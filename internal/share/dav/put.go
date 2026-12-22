@@ -3,9 +3,11 @@ package dav
 import (
 	"context"
 	"errors"
+	"hash/maphash"
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"litepan/internal/domain"
@@ -16,12 +18,11 @@ type uploadPlan struct {
 	accountID int64
 	parentID  string
 	fileName  string
-	existed   bool
+	current   *domain.FileItem
 	noop      bool
 }
 
-func (fs *FileSystem) planUpload(ctx context.Context, webPath string, exclusive bool) (*uploadPlan, error) {
-	parsed := ParseWebDAVPath(webPath)
+func (fs *FileSystem) planUpload(ctx context.Context, parsed ParsedPath, exclusive, fresh bool) (*uploadPlan, error) {
 	if parsed.AccountName == "" || len(parsed.RelParts) == 0 {
 		return nil, os.ErrPermission
 	}
@@ -45,32 +46,54 @@ func (fs *FileSystem) planUpload(ctx context.Context, webPath string, exclusive 
 		}
 		parentID = parentItem.ID
 	}
-	existed := false
-	if cur, _, err := fs.resolver.resolveUnderAccount(ctx, acc.ID, parsed.RelParts); err == nil {
-		if cur.IsDir {
-			return nil, errUploadToCollection
+	var cur *domain.FileItem
+	if fresh {
+		items, err := fs.files.List(ctx, acc.ID, parentID, true)
+		if err != nil {
+			return nil, err
 		}
-		existed = true
-		if exclusive {
-			return nil, os.ErrExist
+		for i := range items {
+			if items[i].Name == fileName {
+				cur = &items[i]
+				break
+			}
 		}
+	} else {
+		cur, _, err = fs.resolver.resolveUnderAccount(ctx, acc.ID, parsed.RelParts)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	}
+	if cur != nil && cur.IsDir {
+		return nil, errUploadToCollection
+	}
+	if cur != nil && exclusive {
+		return nil, os.ErrExist
 	}
 	return &uploadPlan{
 		accountID: acc.ID,
 		parentID:  parentID,
 		fileName:  fileName,
-		existed:   existed,
+		current:   cur,
 	}, nil
 }
 
 var errUploadToCollection = errors.New("cannot overwrite a collection with PUT")
 
+var putPathSeed = maphash.MakeSeed()
+
 func (s *Server) servePut(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	webPath := resourcePath(r)
-	exclusive := r.Header.Get("If-None-Match") == "*"
+	conditional := r.Header.Get("If-Match") != "" || r.Header.Get("If-None-Match") != "" || r.Header.Get("If-Unmodified-Since") != ""
+	// 按路径串行执行 PUT，账号名忽略大小写。
+	parts := ParseWebDAVPath(webPath)
+	key := strings.ToLower(parts.AccountName) + webPathFromParts(parts.RelParts)
+	lock := &s.putLocks[maphash.String(putPathSeed, key)%uint64(len(s.putLocks))]
+	lock.Lock()
+	defer lock.Unlock()
 
-	plan, err := s.fs.planUpload(ctx, webPath, exclusive)
+	plan, err := s.fs.planUpload(ctx, parts, false, conditional)
 	if err != nil {
 		writeUploadErr(w, err)
 		return
@@ -79,8 +102,12 @@ func (s *Server) servePut(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 		return
 	}
+	if !putPreconditionsMet(r.Header, plan.current) {
+		http.Error(w, http.StatusText(http.StatusPreconditionFailed), http.StatusPreconditionFailed)
+		return
+	}
 
-	tmp, tmpPath, release, err := createWebDAVTempFile(s.fs.dataDir, plan.fileName, s.fs.tempRegistry)
+	tmp, tmpPath, release, err := s.fs.createWebDAVTempFile(plan.fileName)
 	if err != nil {
 		s.log.Warn("WebDAV 上传创建临时文件失败", "path", webPath, "err", err)
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
@@ -105,19 +132,16 @@ func (s *Server) servePut(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}
-	parsed := ParseWebDAVPath(webPath)
-	if info.Size() == 0 {
-		if _, staging := stripWebDAVStagingSuffix(plan.fileName); staging {
-			s.fs.resolver.rememberFile(ctx, plan.accountID, parsed.RelParts, plan.parentID, domain.FileItem{
-				Name: plan.fileName,
-				Size: 0,
-			})
-		}
-		if plan.existed {
-			w.WriteHeader(http.StatusNoContent)
-		} else {
-			w.WriteHeader(http.StatusCreated)
-		}
+	status := http.StatusCreated
+	if plan.current != nil {
+		status = http.StatusNoContent
+	}
+	if _, staging := stripWebDAVStagingSuffix(plan.fileName); staging && info.Size() == 0 {
+		s.fs.resolver.rememberFile(ctx, plan.accountID, parts.RelParts, plan.parentID, domain.FileItem{
+			Name: plan.fileName,
+			Size: 0,
+		})
+		w.WriteHeader(status)
 		return
 	}
 
@@ -143,18 +167,61 @@ func (s *Server) servePut(w http.ResponseWriter, r *http.Request) {
 		Size:   result.Size,
 		IDKind: domain.IDStable,
 	}
-	if times, ok := uploadTimesFromContext(ctx); ok && times.ModTime != nil && !times.ModTime.IsZero() {
-		item.ModTime = *times.ModTime
-	} else {
-		item.ModTime = time.Now()
+	if result.FileID != "" {
+		if stored, infoErr := s.fs.files.Info(ctx, plan.accountID, result.FileID); infoErr == nil && stored != nil {
+			item = *stored
+			w.Header().Set("ETag", stableFileETag(item))
+		}
 	}
-	s.fs.resolver.rememberFile(ctx, plan.accountID, parsed.RelParts, plan.parentID, item)
-	w.Header().Set("ETag", stableFileETag(item))
-	if plan.existed {
-		w.WriteHeader(http.StatusNoContent)
-		return
+	s.fs.resolver.rememberFile(ctx, plan.accountID, parts.RelParts, plan.parentID, item)
+	w.WriteHeader(status)
+}
+
+func putPreconditionsMet(h http.Header, current *domain.FileItem) bool {
+	var etag string
+	if current != nil {
+		etag = stableFileETag(*current)
 	}
-	w.WriteHeader(http.StatusCreated)
+	if match := strings.Join(h.Values("If-Match"), ","); match != "" {
+		if !matchesPutETag(match, etag, false) {
+			return false
+		}
+	} else if since, err := http.ParseTime(h.Get("If-Unmodified-Since")); err == nil && current != nil && !current.ModTime.IsZero() {
+		if current.ModTime.Truncate(time.Second).After(since) {
+			return false
+		}
+	}
+	return !matchesPutETag(strings.Join(h.Values("If-None-Match"), ","), etag, true)
+}
+
+func matchesPutETag(list, current string, weak bool) bool {
+	if current == "" {
+		return false
+	}
+	if strings.TrimSpace(list) == "*" {
+		return true
+	}
+	for list = strings.TrimSpace(list); list != ""; list = strings.TrimSpace(list) {
+		tag := list
+		isWeak := strings.HasPrefix(tag, "W/")
+		tag = strings.TrimPrefix(tag, "W/")
+		if !strings.HasPrefix(tag, `"`) {
+			return false
+		}
+		end := strings.IndexByte(tag[1:], '"')
+		if end < 0 {
+			return false
+		}
+		tag, list = tag[:end+2], strings.TrimSpace(tag[end+2:])
+		if list != "" && !strings.HasPrefix(list, ",") {
+			return false
+		}
+		if (weak || !isWeak) && tag == current {
+			return true
+		}
+		list = strings.TrimPrefix(list, ",")
+	}
+	return false
 }
 
 func writeUploadErr(w http.ResponseWriter, err error) {

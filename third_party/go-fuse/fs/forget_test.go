@@ -78,6 +78,7 @@ func TestForget(t *testing.T) {
 		EntryTimeout:      &ttl,
 	}
 	options.Debug = testutil.VerboseTest()
+	options.PanicHandler = testutil.PanicHandler(t, fuse.EIO)
 	dir := t.TempDir()
 
 	rawFS := NewNodeFS(root, options)
@@ -106,9 +107,9 @@ func TestForget(t *testing.T) {
 	time.Sleep(ttl)
 
 	bridge := rawFS.(*rawBridge)
-	bridge.mu.Lock()
-	l := len(bridge.kernelNodeIds)
-	bridge.mu.Unlock()
+	bridge.ids.mu.Lock()
+	l := len(bridge.ids.nodes)
+	bridge.ids.mu.Unlock()
 	if l != 1 {
 		t.Fatalf("got %d live nodes, want 1", l)
 	}

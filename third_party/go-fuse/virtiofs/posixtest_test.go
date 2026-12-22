@@ -5,6 +5,8 @@
 package virtiofs
 
 import (
+	"bytes"
+	"context"
 	"log"
 	"os"
 	"os/exec"
@@ -14,7 +16,25 @@ import (
 	"testing"
 
 	"github.com/hanwen/go-fuse/v2/fs"
+	"github.com/hanwen/go-fuse/v2/fuse"
 )
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 // buildStaticPosixtest compiles the posixtest package into a static test binary
 // and returns its path.  The binary is placed in a temp file owned by the
@@ -36,7 +56,8 @@ func buildStaticPosixtest(t *testing.T) string {
 
 // TestPosixtest runs the posixtest suite inside a QEMU VM against a virtiofs
 // mount backed by a host loopback, exercising the full virtiofs + go-fuse
-// stack end-to-end.
+// stack end-to-end. With CAP_SECURITY_CTX, the kernel sends a request
+// extension for every create-type op, even without an LSM.
 func TestPosixtest(t *testing.T) {
 	posixBin := buildStaticPosixtest(t)
 
@@ -46,15 +67,36 @@ func TestPosixtest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var logBuf lockedBuffer
 	opts := &fs.Options{}
-	opts.Logger = log.Default()
+	opts.Debug = true
+	opts.Logger = log.New(&logBuf, "", 0)
 	opts.MountOptions.Logger = opts.Logger
-	//	opts.Debug = true
+	opts.MountOptions.ExtraCapabilities = fuse.CAP_SECURITY_CTX
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("debug log:\n%s", logBuf.String())
+		}
+	})
 
+	// MemRegularFile returns ReadResultData, and has no Writev.
+	content := make([]byte, 128<<10+123)
+	for i := range content {
+		content[i] = byte(i * 7 / 3)
+	}
 	r := &killNotifyRoot{
 		LoopbackNode: root.(*fs.LoopbackNode),
+		mem: map[string]*fs.MemRegularFile{
+			"src.bin": {Data: content},
+			"dst.bin": {},
+		},
 	}
 	r.notify = sync.NewCond(&r.mu)
+	opts.OnAdd = func(ctx context.Context) {
+		for _, f := range r.mem {
+			r.NewPersistentInode(ctx, f, fs.StableAttr{})
+		}
+	}
 
 	rawFS := fs.NewNodeFS(r, opts)
 
@@ -82,6 +124,11 @@ mkdir -p /mnt/tmp
     > /mnt/test_output.txt 2>&1
 echo $? > /mnt/test_exit.txt
 
+# posixtest has no MKNOD.
+mkfifo /mnt/fifo
+
+cat /mnt/src.bin > /mnt/dst.bin
+
 ls /mnt/killme.txt
 reboot -n -f
 `
@@ -93,22 +140,7 @@ reboot -n -f
 		t.Fatal(err)
 	}
 
-	cmd := exec.Command(testAssets.qemuBin,
-		"-M", "pc", "-m", "4G", "-cpu", "host", "-smp", "2",
-		"-enable-kvm",
-		"-chardev", "socket,id=char0,path="+sockpath,
-		"-device", "vhost-user-fs-pci,queue-size=1024,chardev=char0,tag=myfs",
-		"-object", "memory-backend-file,id=mem,size=4G,mem-path=/dev/shm,share=on",
-		"-numa", "node,memdev=mem",
-		"-kernel", testAssets.kernel,
-		"-initrd", ramdisk,
-		"-nographic",
-		"-no-reboot",
-		"-append", "console=ttyS0",
-	)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	cmd := newQemuCmd(sockpath, ramdisk)
 	log.Println("running", cmd.Args)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -164,4 +196,34 @@ reboot -n -f
 		t.Error("guest did not signal completion (killme.txt not looked up)")
 	}
 
+	if fi, err := os.Lstat(orig + "/fifo"); err != nil {
+		t.Errorf("Lstat: %v", err)
+	} else if fi.Mode().Type() != os.ModeNamedPipe {
+		t.Errorf("Lstat(fifo): got type %v", fi.Mode().Type())
+	}
+
+	if dst := r.mem["dst.bin"].Data; !bytes.Equal(dst, content) {
+		t.Errorf("dst.bin: got %d bytes, want %d", len(dst), len(content))
+	}
+
+	debugLog := logBuf.String()
+	if !strings.Contains(debugLog, "SECURITY_CTX") {
+		t.Log("guest kernel does not support CAP_SECURITY_CTX")
+		return
+	}
+	for _, op := range []string{"SYMLINK", "MKDIR", "MKNOD", "CREATE"} {
+		found := false
+		for _, l := range strings.Split(debugLog, "\n") {
+			if strings.HasPrefix(l, "rx ") && strings.Contains(l, ": "+op+" ") {
+				found = true
+				if !strings.Contains(l, " ext{") {
+					t.Errorf("%s request has no extension: %s", op, l)
+					break
+				}
+			}
+		}
+		if !found {
+			t.Errorf("no %s request in log", op)
+		}
+	}
 }

@@ -6,6 +6,7 @@ import SectionTabBar from "@/components/admin/SectionTabBar.vue";
 import AdminSettingsDrawer from "@/components/admin/AdminSettingsDrawer.vue";
 import type StrmScrapePanelComponent from "@/components/admin/StrmScrapePanel.vue";
 import { useSectionTabRoute } from "@/composables/useSectionTabRoute";
+import { getAdminPageTabs } from "@/config/adminMenu";
 import { useSettingsPageDirty } from "@/composables/useSettingsPageDirty";
 import { readPanelSaving, type SettingsPanelExpose } from "@/composables/useSettingsForm";
 
@@ -18,17 +19,14 @@ const SCRAPE_TAB = "scrape";
 const PROXY_TAB = "proxy";
 const ENHANCED_TAB = "enhanced";
 const BACKUP_TAB = "backup";
-const tabs = [
-  { key: SCRAPE_TAB, label: "STRM 刮削" },
-  { key: ENHANCED_TAB, label: "增强工具" },
-  { key: BACKUP_TAB, label: "备份管理" },
-];
+const tabs = getAdminPageTabs("tools");
 
 const settingsDrawerOpen = ref(false);
 const enhancedSearchOpen = ref(false);
 const cloudToolsRef = ref<{ clearSearch: () => void } | null>(null);
 const scrapeSettingsVisited = ref(false);
 const scrapePanelRef = ref<InstanceType<typeof StrmScrapePanelComponent> | null>(null);
+const scrapeDetailOpen = ref(false);
 const scrapeSettingsRef = ref<SettingsPanelExpose | null>(null);
 const scrapePanelDirty = ref(false);
 
@@ -112,19 +110,27 @@ async function handleDrawerSave() {
     <SectionTabBar :model-value="activeTab" :tabs="tabs" @update:model-value="setActiveTab">
       <template #actions>
         <template v-if="isScrapeTab">
-          <AppButton
-            v-if="scrapePanelRef?.running"
-            type="button"
-            variant="secondary"
-            @click="scrapePanelRef?.stopScrape()"
-          >
-            停止刮削
-          </AppButton>
-          <AppButton v-else type="button" variant="primary" @click="scrapePanelRef?.startScrape()">
-            开始刮削
-          </AppButton>
+          <div class="scrape-topbar-actions" :class="{ 'is-detail-open': scrapeDetailOpen }">
+            <AppButton
+              v-if="scrapePanelRef?.running"
+              type="button"
+              variant="secondary"
+              @click="scrapePanelRef?.stopScrape()"
+            >
+              停止刮削
+            </AppButton>
+            <AppButton v-else type="button" variant="primary" @click="scrapePanelRef?.startScrape()">
+              开始刮削
+            </AppButton>
+          </div>
         </template>
-        <AppButton v-else-if="isEnhancedTab" type="button" variant="secondary" @click="enhancedSearchOpen = true">
+        <AppButton
+          v-else-if="isEnhancedTab"
+          type="button"
+          variant="secondary"
+          class="aux-tools-search-action"
+          @click="enhancedSearchOpen = true"
+        >
           搜索工具
         </AppButton>
       </template>
@@ -134,7 +140,9 @@ async function handleDrawerSave() {
       v-if="tabsVisited[SCRAPE_TAB]"
       v-show="isScrapeTab"
       ref="scrapePanelRef"
+      :active="isScrapeTab"
       @open-settings="openScrapeSettings"
+      @detail-change="scrapeDetailOpen = $event"
     />
     <CloudToolsPanel
       v-if="tabsVisited[ENHANCED_TAB]"
@@ -158,3 +166,17 @@ async function handleDrawerSave() {
     </AdminSettingsDrawer>
   </div>
 </template>
+
+<style scoped>
+/* 小屏 topmenu 只保留 tabs；搜索入口在手机屏幕内隐藏。 */
+@media (max-width: 768px) {
+  .aux-tools-search-action {
+    display: none;
+  }
+
+  /* 详情页里不再保留海报墙首页的开始/停止刮削 FAB。 */
+  .scrape-topbar-actions.is-detail-open {
+    display: none;
+  }
+}
+</style>

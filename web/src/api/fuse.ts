@@ -8,6 +8,7 @@ export interface FuseMount {
   root_item_id: string;
   root_path: string;
   mount_point: string;
+  volume_label?: string;
   read_only: boolean;
   auto_mount: boolean;
   uid: number;

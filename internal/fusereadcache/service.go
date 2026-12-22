@@ -3,7 +3,6 @@ package fusereadcache
 import (
 	"context"
 	"io"
-	"path/filepath"
 	"sync"
 	"time"
 
@@ -13,6 +12,7 @@ import (
 type Service struct {
 	settings       *settings.Service
 	store          *storeLayer
+	dataDir        string
 	mu             sync.Mutex
 	usedBytes      int64
 	usageKnown     bool
@@ -25,7 +25,7 @@ type Options struct {
 }
 
 func New(ctx context.Context, opts Options) (*Service, error) {
-	root := filepath.Join(opts.DataDir, SubdirName)
+	root := ResolveRoot(opts.DataDir, opts.Settings)
 	if err := validateRoot(root); err != nil {
 		return nil, err
 	}
@@ -33,7 +33,16 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Service{settings: opts.Settings, store: st}, nil
+	return &Service{settings: opts.Settings, store: st, dataDir: opts.DataDir}, nil
+}
+
+// ReadCacheRoot 返回读缓存目录的配置值（未保存为空时回退默认目录）。
+// 注意：仅反映配置，进程内实际生效目录在启动时确定，修改后需重启生效。
+func (s *Service) ReadCacheRoot() string {
+	if s == nil {
+		return ""
+	}
+	return ResolveRoot(s.dataDir, s.settings)
 }
 
 func (s *Service) Close() error {

@@ -2,6 +2,7 @@ package fusereadcache
 
 import (
 	"context"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -52,7 +53,7 @@ func LoadConfig(ctx context.Context, svc *settings.Service) Config {
 	}
 }
 
-func ConfigPatch(enabled bool, maxGB, retentionDays int, policy string) map[string]string {
+func ConfigPatch(enabled bool, maxGB, retentionDays int, policy, rootPath string) map[string]string {
 	if policy != PolicyLargeFile {
 		policy = PolicyLRU
 	}
@@ -77,5 +78,17 @@ func ConfigPatch(enabled bool, maxGB, retentionDays int, policy string) map[stri
 		settings.KeyFuseReadCacheMaxGB:          strconv.Itoa(maxGB),
 		settings.KeyFuseReadCacheRetentionDays:  strconv.Itoa(retentionDays),
 		settings.KeyFuseReadCacheEvictionPolicy: policy,
+		settings.KeyFuseReadCacheRoot:           strings.TrimSpace(rootPath),
 	}
+}
+
+// ResolveRoot 返回读缓存实际使用的根目录：设置 fuse_read_cache_root 非空时优先，
+// 否则回退到 DataDir/fuse_read_cache。
+func ResolveRoot(dataDir string, svc *settings.Service) string {
+	if svc != nil {
+		if v := strings.TrimSpace(svc.String(settings.KeyFuseReadCacheRoot)); v != "" {
+			return v
+		}
+	}
+	return filepath.Join(dataDir, SubdirName)
 }

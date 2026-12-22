@@ -8,6 +8,7 @@ import {
   onUnmounted,
   reactive,
   ref,
+  useId,
   watch,
 } from "vue";
 import { storeToRefs } from "pinia";
@@ -16,6 +17,7 @@ import {
   applyMediaOrganizeTask,
   batchDeleteMediaOrganizePlanActions,
   createMediaOrganizeTask,
+  createQuickMediaOrganizeTask,
   deleteMediaOrganizePlanAction,
   deleteMediaOrganizeTask,
   fetchMediaOrganizeLogs,
@@ -35,20 +37,21 @@ import {
   type MediaOrganizeTask,
   type MediaOrganizeTaskInput,
   type MediaOrganizeTmdbSearchHit,
+  type QuickMediaOrganizeSource,
 } from "@/api/mediaOrganize";
-import AccountFolderField from "@/components/admin/AccountFolderField.vue";
 import AdminEmptyState from "@/components/admin/AdminEmptyState.vue";
 import AdminRunStatusCell from "@/components/admin/AdminRunStatusCell.vue";
 import AdminTableActionBtn from "@/components/admin/AdminTableActionBtn.vue";
 import AdminRowActions from "@/components/admin/AdminRowActions.vue";
 import type { AdminRunStatusVariant } from "@/components/admin/adminRunStatus";
-import FormField from "@/components/base/FormField.vue";
 import AppButton from "@/components/base/AppButton.vue";
 import AppInput from "@/components/base/AppInput.vue";
 import AppModal from "@/components/base/AppModal.vue";
+import TaskTileDialog from "@/components/admin/TaskTileDialog.vue";
+import TaskAccountLogo from "@/components/admin/TaskAccountLogo.vue";
+import SettingsHelpTooltip from "@/components/admin/SettingsHelpTooltip.vue";
 import BusySpinner from "@/components/base/BusySpinner.vue";
 import AppSelect from "@/components/base/AppSelect.vue";
-import SettingsHelpTooltip from "@/components/admin/SettingsHelpTooltip.vue";
 import FolderPickerModal from "@/components/file/FolderPickerModal.vue";
 import { useAccountPathLabel } from "@/composables/useAccountPathLabel";
 import { useAdminPageLoading } from "@/composables/useAdminLoadingBar";
@@ -82,14 +85,14 @@ const accountsStore = useAccountsStore();
 const { accounts } = storeToRefs(accountsStore);
 
 const boolOptions = [
-  { value: "true", label: "开启" },
-  { value: "false", label: "关闭" },
+  { value: "true", label: "开启", description: "启用该选项" },
+  { value: "false", label: "关闭", description: "不启用该选项" },
 ];
 
 const mediaTypeOptions = [
-  { value: "auto", label: "自动检测" },
-  { value: "movie", label: "电影" },
-  { value: "tv", label: "剧集" },
+  { value: "auto", label: "自动检测", description: "根据文件内容判断类型" },
+  { value: "movie", label: "电影", description: "按电影整理" },
+  { value: "tv", label: "剧集", description: "按剧集整理" },
 ];
 
 
@@ -121,6 +124,12 @@ const emptyForm = (): TaskForm => ({
   recursive: true,
 });
 
+const props = defineProps<{ quickSource?: QuickMediaOrganizeSource }>();
+
+const quickTask = ref<MediaOrganizeTask | null>(null);
+const quickRunning = ref(false);
+const quickStopping = ref(false);
+
 const tasks = ref<MediaOrganizeTask[]>([]);
 const organizeTaskList = ref<HTMLElement | null>(null);
 const { removeWithDust } = useDustRemoval();
@@ -128,12 +137,36 @@ const refreshing = ref(false);
 const listReady = ref(false);
 useAdminPageLoading(
   "tasks",
-  computed(() => (!listReady.value || refreshing.value) && !tasks.value.length),
+  computed(() => !props.quickSource && (!listReady.value || refreshing.value) && !tasks.value.length),
 );
 const dialogOpen = ref(false);
 const editingId = ref<string | null>(null);
 const submitting = ref(false);
 const form = reactive(emptyForm());
+const directToTarget = ref("false");
+const renameMarkerId = useId();
+const isQuickMove = computed(() => Boolean(props.quickSource) && form.action_type === "move");
+const actionModeLabel = computed(() => {
+  if (form.action_type === "move") return props.quickSource ? "整理到其他目录" : "移动到新目录";
+  return props.quickSource ? "原地整理" : "原地重命名";
+});
+const nextActionModeLabel = computed(() => {
+  if (form.action_type === "move") return props.quickSource ? "原地整理" : "原地重命名";
+  return props.quickSource ? "整理到其他目录" : "移动到新目录";
+});
+
+const targetDirLabel = computed(() => isQuickMove.value && directToTarget.value === "true" ? "目标目录" : "目标根目录");
+if (props.quickSource) {
+  Object.assign(form, {
+    task_name: props.quickSource.name,
+    account_id: props.quickSource.accountId,
+    target_directory: props.quickSource.path,
+    target_directory_id: props.quickSource.directoryId,
+    action_type: "rename",
+    rename_marker: "off",
+  });
+  dialogOpen.value = true;
+}
 const sourcePickerOpen = ref(false);
 const rootPickerOpen = ref(false);
 
@@ -141,6 +174,7 @@ const logTaskId = ref<string | null>(null);
 const logTaskName = ref("");
 const logs = ref<MediaOrganizeLogEntry[]>([]);
 const logBodyRef = ref<HTMLElement | null>(null);
+const quickLogBodyRef = ref<HTMLElement | null>(null);
 const logAutoCloseOnFinish = ref(false);
 let logPollTimer: number | null = null;
 let logAutoCloseTimer: number | null = null;
@@ -311,10 +345,13 @@ async function applyMatchBinding() {
 }
 
 const activeAccounts = computed(() => accounts.value.filter((a) => a.is_active));
+const selectedSourceAccount = computed(
+  () => accounts.value.find((account) => account.id === form.account_id) ?? null,
+);
 
 const runningCount = computed(() => tasks.value.filter((t) => isTaskActive(t)).length);
 const errorTaskCount = computed(
-  () => tasks.value.filter((t) => (t.last_run_result?.failed || 0) > 0).length,
+  () => tasks.value.filter((t) => organizeStatusVariant(t) === "error").length,
 );
 const taskCount = computed(() => tasks.value.length);
 
@@ -351,6 +388,8 @@ const organizeSuccessRate = computed<number | null>(() => {
 
 // 任务统计上报给页面顶部的仪表带（目录整理页用仪表带替代了原来的三张统计卡）。
 const emit = defineEmits<{
+  "quick-close": [];
+  "quick-complete": [];
   stats: [
     {
       total: number;
@@ -492,9 +531,15 @@ function openEdit(task: MediaOrganizeTask) {
   dialogOpen.value = true;
 }
 
+function toggleActionType() {
+  switchActionType(form.action_type === "move" ? "rename" : "move");
+}
+
 function switchActionType(type: string) {
   form.action_type = type;
-  if (type === "rename" && !form.rename_marker.trim()) form.rename_marker = "tmdb";
+  if (type === "rename" && !form.rename_marker.trim()) {
+    form.rename_marker = props.quickSource ? "off" : "tmdb";
+  }
 }
 
 function openRootPicker() {
@@ -508,14 +553,26 @@ function openRootPicker() {
 function onSourceFolderPicked(payload: { accountId: number; parentId: string; path: string }) {
   form.account_id = payload.accountId;
   form.target_directory = payload.path || "/";
-  form.target_directory_id = payload.parentId;
+  // 选择存储根目录时选择器回传空 ID，统一归一化为 "0"，避免后端计划器因空 ID 跳过扫描
+  form.target_directory_id = payload.parentId || "0";
   sourcePickerOpen.value = false;
 }
 
 function onRootFolderPicked(payload: { accountId: number; parentId: string; path: string }) {
+  if (props.quickSource) {
+    const source = props.quickSource;
+    if (payload.accountId !== source.accountId) return;
+    // Windows 本地路径使用反斜杠，统一成正斜杠后再比较嵌套关系
+    const pickedPath = (payload.path || "").replace(/\\/g, "/");
+    const sourcePath = (source.path || "").replace(/\\/g, "/").replace(/\/+$/, "");
+    if (payload.parentId === source.directoryId || pickedPath === sourcePath || pickedPath.startsWith(sourcePath + "/")) {
+      toast.error("目标目录不能是整理目录或其中的子目录");
+      return;
+    }
+  }
   form.account_id = payload.accountId;
   form.target_root = payload.path || "/";
-  form.target_root_id = payload.parentId;
+  form.target_root_id = payload.parentId || "0";
   rootPickerOpen.value = false;
 }
 
@@ -555,6 +612,20 @@ async function submitTask() {
   submitting.value = true;
   try {
     const body = buildPayload();
+    if (props.quickSource) {
+      const task = await createQuickMediaOrganizeTask({
+        ...body,
+        source_parent_id: props.quickSource.parentId,
+        direct_to_target: isQuickMove.value && directToTarget.value === "true",
+      });
+      quickTask.value = task;
+      dialogOpen.value = false;
+      planTaskId.value = task.id;
+      planTaskName.value = task.task_name;
+      planOpen.value = true;
+      await runPlanGeneration(task.id);
+      return;
+    }
     if (editingId.value) {
       await updateMediaOrganizeTask(editingId.value, body);
       toast.success("任务已更新");
@@ -565,7 +636,7 @@ async function submitTask() {
     dialogOpen.value = false;
     await loadTasks();
   } catch (e) {
-    toast.error(getApiErrorMessage(e, "保存任务失败"));
+    toast.error(getApiErrorMessage(e, props.quickSource ? "无法开始整理" : "保存任务失败"));
   } finally {
     submitting.value = false;
   }
@@ -648,11 +719,14 @@ function patchTaskFromLogs(taskId: string, status?: string, lastRunResult?: Medi
 async function loadLogs(taskId: string) {
   try {
     const data = await fetchMediaOrganizeLogs(taskId);
+    if (logTaskId.value !== taskId) return;
+    if (quickTask.value?.id === taskId && quickRunning.value && !data.is_running) {
+      quickRunning.value = false;
+      emit("quick-complete");
+    }
     logs.value = data.logs || [];
     patchTaskFromLogs(taskId, data.status, data.last_run_result);
-    await nextTick();
-    if (logBodyRef.value) logBodyRef.value.scrollTop = logBodyRef.value.scrollHeight;
-    if (!["running", "planning", "stopping"].includes(data.status)) {
+    if (!data.is_running && !["running", "planning", "stopping"].includes(data.status)) {
       stopLogPolling();
       if (logAutoCloseOnFinish.value && logTaskId.value === taskId) {
         scheduleLogPanelAutoClose();
@@ -791,7 +865,47 @@ async function refreshPlan() {
   if (planTaskId.value) await runPlanGeneration(planTaskId.value, "计划已重新生成", "生成失败");
 }
 
+function closeConfigDialog() {
+  if (props.quickSource && submitting.value) return;
+  dialogOpen.value = false;
+  if (props.quickSource) emit("quick-close");
+}
+
+async function closeQuickOrganize(returnToSettings = false) {
+  if (planLoading.value || planApplying.value || quickRunning.value) return;
+  const task = quickTask.value;
+  if (!task) return;
+  quickTask.value = null;
+  resetPlanDialog();
+  closeLogPanel();
+  void deleteMediaOrganizeTask(task.id).catch(() => {});
+  if (returnToSettings) {
+    dialogOpen.value = true;
+  } else {
+    emit("quick-close");
+  }
+}
+
+async function stopQuickOrganize() {
+  if (!quickTask.value || quickStopping.value) return;
+  quickStopping.value = true;
+  try {
+    await stopMediaOrganizeTask(quickTask.value.id);
+  } catch (e) {
+    quickStopping.value = false;
+    toast.error(getApiErrorMessage(e, "停止整理失败"));
+  }
+}
+
 function closePlanDialog() {
+  if (props.quickSource) {
+    void closeQuickOrganize();
+    return;
+  }
+  resetPlanDialog();
+}
+
+function resetPlanDialog() {
   planOpen.value = false;
   planTaskId.value = null;
   planTaskName.value = "";
@@ -806,6 +920,13 @@ async function applyPlan() {
   planApplying.value = true;
   try {
     await applyMediaOrganizeTask(planTaskId.value);
+    if (quickTask.value) {
+      quickRunning.value = true;
+      quickStopping.value = false;
+      resetPlanDialog();
+      openLogPanel(quickTask.value, { autoCloseOnFinish: false });
+      return;
+    }
     toast.success("计划已开始执行，可在日志中查看进度");
     const taskId = planTaskId.value;
     closePlanDialog();
@@ -917,11 +1038,15 @@ async function removePlanGroup(group: PlanGroup) {
 
 watch(logs, async () => {
   await nextTick();
-  if (logBodyRef.value) logBodyRef.value.scrollTop = logBodyRef.value.scrollHeight;
+  const body = quickLogBodyRef.value ?? logBodyRef.value;
+  if (body) body.scrollTop = body.scrollHeight;
 });
 
 onMounted(async () => {
-  await Promise.all([loadTasks(), accountsStore.loadAccounts()]);
+  await Promise.all([
+    accountsStore.loadAccounts(),
+    props.quickSource ? undefined : loadTasks(),
+  ]);
 });
 
 let activatedOnce = false;
@@ -962,9 +1087,9 @@ defineExpose({
 </script>
 
 <template>
-  <div class="organize-panel">
+  <div :class="{ 'organize-panel': !quickSource }">
     <AdminEmptyState
-      v-if="listReady && !refreshing && !tasks.length"
+      v-if="!quickSource && listReady && !refreshing && !tasks.length"
       icon="hand-folder"
       title="还没有整理任务"
       description="添加整理任务后，可以预览整理目标，并在确认无误后手动执行。"
@@ -1056,7 +1181,7 @@ defineExpose({
       </table>
     </div>
 
-    <div v-if="logTaskId" class="organize-log-panel">
+    <div v-if="logTaskId && !quickSource" class="organize-log-panel">
       <header class="organize-log-panel__head">
         <div class="organize-log-panel__title">
           <span>整理日志</span>
@@ -1073,86 +1198,146 @@ defineExpose({
       </div>
     </div>
 
-    <AppModal :open="dialogOpen" :title="editingId ? '修改任务' : '新建整理任务'" size="md" @close="dialogOpen = false">
-      <div class="modal-form">
-        <div class="modal-form__row">
-          <FormField label="任务名称">
-            <AppInput v-model="form.task_name" maxlength="10" placeholder="例如：电影整理" />
-          </FormField>
-          <FormField label="操作方式">
-            <div class="mo-toggle-group">
-              <button
-                type="button"
-                class="mo-toggle-btn"
-                :class="{ 'mo-toggle-btn--active': form.action_type === 'rename' }"
-                @click="switchActionType('rename')"
-              >
-                原地重命名
-              </button>
-              <button
-                type="button"
-                class="mo-toggle-btn"
-                :class="{ 'mo-toggle-btn--active': form.action_type === 'move' }"
-                @click="switchActionType('move')"
-              >
-                移动到新目录
-              </button>
-            </div>
-          </FormField>
-        </div>
-
-        <FormField label="整理目录">
-          <AccountFolderField
-            :display="sourceDirDisplay"
-            :title="sourceDirTitle"
-            @browse="sourcePickerOpen = true"
-          />
-        </FormField>
-
-        <div v-if="form.action_type === 'move'" class="modal-form__row">
-          <FormField label="目标根目录">
-            <AccountFolderField
-              :display="rootDirDisplay"
-              :title="rootDirTitle"
-              placeholder="点击浏览选择目录"
-              @browse="openRootPicker"
-            />
-          </FormField>
-          <FormField label="媒体类型">
-            <AppSelect v-model="form.media_type" :options="mediaTypeOptions" />
-          </FormField>
-        </div>
-
-        <div v-else class="modal-form__row">
-          <FormField label="整理标识">
-            <template #help>
-              <SettingsHelpTooltip title="整理标识说明">
-                <p>原地重命名靠它判断哪些文件已整理过，避免重复处理。</p>
-                <p><b>tmdb</b>（推荐）：文件名写入 {"{tmdb-xxxx}"} 作为标识。</p>
-                <p><b>off</b>：文件名不写入任何标识，靠规范命名结构判断。</p>
-                <p><b>自定义</b>（如 v2）：文件名写入 [v2] 作为标识。</p>
-              </SettingsHelpTooltip>
-            </template>
-            <AppInput v-model="form.rename_marker" placeholder="tmdb（推荐）/ off / 自定义如 v2" />
-          </FormField>
-          <FormField label="媒体类型">
-            <AppSelect v-model="form.media_type" :options="mediaTypeOptions" />
-          </FormField>
-        </div>
-
-        <div class="modal-form__row">
-          <FormField label="使用 TMDB 匹配">
-            <AppSelect v-model="form.use_tmdb" :options="boolOptions" />
-          </FormField>
-        </div>
-
-        <div class="modal-form__footer">
-          <AppButton type="button" variant="primary" :disabled="submitting" @click="submitTask">
-            {{ submitting ? "保存中…" : editingId ? "更新任务" : "保存任务" }}
-          </AppButton>
+    <AppModal
+      :open="Boolean(quickSource && logTaskId)"
+      title="整理日志"
+      size="md"
+      @close="closeQuickOrganize()"
+    >
+      <div class="organize-log-panel">
+        <div ref="quickLogBodyRef" class="organize-log-panel__body">
+          <div v-if="!logs.length" class="organize-log-panel__empty">等待任务输出…</div>
+          <div v-for="(line, index) in logs" :key="index" class="organize-log-line">
+            <span class="organize-log-time">[{{ line.time }}]</span>
+            <span>{{ line.message }}</span>
+          </div>
         </div>
       </div>
+      <template #footer>
+        <AppButton v-if="quickRunning" variant="secondary" :disabled="quickStopping" @click="stopQuickOrganize">
+          {{ quickStopping ? "正在停止…" : "停止整理" }}
+        </AppButton>
+        <AppButton v-else variant="secondary" @click="closeQuickOrganize()">关闭</AppButton>
+      </template>
     </AppModal>
+
+    <TaskTileDialog
+      :open="dialogOpen"
+      :title="quickSource ? '整理此目录' : editingId ? '修改整理任务' : '新建整理任务'"
+      :banner-title="quickSource ? '快捷整理' : '整理任务'"
+      :banner-sub="quickSource ? 'QUICK ORGANIZE' : 'MEDIA ORGANIZE'"
+      :min-height="quickSource ? 0 : 430"
+      @close="closeConfigDialog"
+    >
+      <div class="task-tile-form">
+        <div class="task-tile task-tile--source" @click="!quickSource && (sourcePickerOpen = true)">
+          <span class="task-tile__icon" aria-hidden="true">
+            <TaskAccountLogo v-if="selectedSourceAccount" :account="selectedSourceAccount" />
+            <svg v-else viewBox="0 0 16 16">
+              <path d="M1.8 4.2h4l1.3 1.5h7.1v6.5c0 .6-.5 1.1-1.1 1.1H2.9c-.6 0-1.1-.5-1.1-1.1V4.2Z" />
+              <path d="M1.8 4.2V3.1c0-.6.5-1.1 1.1-1.1h3.3l1.3 1.5h5.2c.6 0 1.1.5 1.1 1.1v1.1" />
+            </svg>
+          </span>
+          <span class="task-tile__main">
+            <span class="task-tile__label">整理目录</span>
+            <button
+              type="button"
+              class="task-tile__source"
+              :title="sourceDirTitle || '选择整理目录'"
+              @click.stop="!quickSource && (sourcePickerOpen = true)"
+            >
+              {{ sourceDirDisplay || "选择整理目录" }}
+            </button>
+          </span>
+          <button
+            v-if="!quickSource"
+            type="button"
+            class="task-tile__change"
+            @click="sourcePickerOpen = true"
+          >
+            更改
+          </button>
+        </div>
+
+        <label v-if="!quickSource" class="task-tile">
+          <span class="task-tile__label">任务名称</span>
+          <input v-model="form.task_name" class="task-tile__input" maxlength="10" placeholder="例如：电影整理" />
+        </label>
+
+        <button
+          type="button"
+          class="task-tile task-tile--mode"
+          :aria-label="`当前操作方式：${actionModeLabel}，点击切换为${nextActionModeLabel}`"
+          :title="`点击切换为${nextActionModeLabel}`"
+          @click="toggleActionType"
+        >
+          <span class="task-tile__label">操作方式</span>
+          <span class="task-tile__mode-value">
+            <Transition name="task-mode" mode="out-in">
+              <span :key="form.action_type">{{ actionModeLabel }}</span>
+            </Transition>
+          </span>
+          <span class="task-tile__mode-switch" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 7h11l-3-3" />
+              <path d="M16 13H5l3 3" />
+            </svg>
+          </span>
+        </button>
+
+        <template v-if="form.action_type === 'move'">
+          <button type="button" class="task-tile task-tile--clickable" :title="rootDirTitle" @click="openRootPicker">
+            <span class="task-tile__label">{{ targetDirLabel }}</span>
+            <span class="task-tile__source">{{ rootDirDisplay || "点击选择目录" }}</span>
+          </button>
+          <div class="task-tile">
+            <span class="task-tile__label">媒体类型</span>
+            <AppSelect v-model="form.media_type" :options="mediaTypeOptions" variant="cards" aria-label="媒体类型" />
+          </div>
+        </template>
+
+        <template v-else>
+          <div class="task-tile">
+            <div class="task-tile__label task-tile__label--with-help">
+              <label :for="renameMarkerId">整理标识</label>
+              <SettingsHelpTooltip title="整理标识说明" trigger="click">
+                <p>原地整理靠它判断哪些文件已整理过，避免重复处理。</p>
+                <p><b>tmdb</b>：在文件名中写入 TMDB 编号，如 {tmdb-12345}。</p>
+                <p><b>off</b>：不写入标识，按规范命名结构判断。</p>
+                <p><b>自定义</b>：填写 v2 时，文件名会写入 [v2]。</p>
+              </SettingsHelpTooltip>
+            </div>
+            <input :id="renameMarkerId" v-model="form.rename_marker" class="task-tile__input" placeholder="tmdb / off / v2" />
+          </div>
+          <div class="task-tile">
+            <span class="task-tile__label">媒体类型</span>
+            <AppSelect v-model="form.media_type" :options="mediaTypeOptions" variant="cards" aria-label="媒体类型" />
+          </div>
+        </template>
+
+        <div class="task-tile">
+          <span class="task-tile__label">使用 TMDB 匹配</span>
+          <AppSelect v-model="form.use_tmdb" :options="boolOptions" variant="cards" aria-label="使用 TMDB 匹配" />
+        </div>
+
+        <div v-if="isQuickMove" class="task-tile">
+          <span class="task-tile__label">直接放入目标目录</span>
+          <AppSelect v-model="directToTarget" :options="boolOptions" variant="cards" aria-label="直接放入目标目录" />
+        </div>
+        <div v-else-if="quickSource" class="task-tile task-tile--spacer" aria-hidden="true" />
+
+      </div>
+      <template #footer>
+        <AppButton
+          type="button"
+          variant="primary"
+          :disabled="submitting || Boolean(quickSource && form.action_type === 'move' && !form.target_root)"
+          @click="submitTask"
+        >
+          {{ quickSource ? "预览整理" : submitting ? "保存中…" : editingId ? "更新任务" : "保存任务" }}
+        </AppButton>
+      </template>
+    </TaskTileDialog>
 
     <AppModal :open="planOpen" size="lg" @close="closePlanDialog">
       <template #header>
@@ -1162,6 +1347,9 @@ defineExpose({
         </h3>
       </template>
 
+      <div v-if="isQuickMove" class="organize-quick-path">
+        {{ form.target_directory }} → {{ form.target_root }}
+      </div>
       <div class="organize-plan-content">
         <div v-if="planLoading" class="organize-plan-loading">
         <BusySpinner variant="notch" :size="40" color="var(--brand)" />
@@ -1296,6 +1484,9 @@ defineExpose({
                     <span class="organize-plan-new">{{ group.titleNew }}</span>
                   </span>
                   <span v-else class="organize-plan-group-title" :title="group.title">{{ group.title }}</span>
+                  <div v-if="isQuickMove && group.targetRelativePath" class="organize-plan-group-destination organize-quick-path">
+                    {{ form.target_root.replace(/\/+$/, "") }}/{{ group.targetRelativePath }}
+                  </div>
                 </div>
                 <span class="organize-plan-group-right">
                   <span class="organize-plan-group-badges">
@@ -1463,6 +1654,9 @@ defineExpose({
       </div>
 
       <template #footer>
+          <AppButton v-if="quickSource" variant="secondary" :disabled="planLoading || planApplying" @click="closeQuickOrganize(true)">
+            返回设置
+          </AppButton>
           <AppButton type="button" variant="secondary" :disabled="planLoading || planApplying" @click="refreshPlan">重新生成</AppButton>
           <AppButton
             type="button"
@@ -1549,7 +1743,8 @@ defineExpose({
       :account-id="form.account_id || null"
       :accounts="activeAccounts"
       :initial-path="form.target_root"
-      title="选择目标根目录"
+      :excluded-folder-ids="quickSource ? [quickSource.directoryId] : []"
+      :title="`选择${targetDirLabel}`"
       @close="rootPickerOpen = false"
       @resolve="onRootFolderPicked"
     />
@@ -1557,6 +1752,12 @@ defineExpose({
 </template>
 
 <style scoped>
+.organize-quick-path {
+  color: var(--text-muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
 .organize-panel {
   padding-bottom: 24px;
 }
@@ -1678,11 +1879,6 @@ defineExpose({
   width: 18%;
 }
 
-.organize-table th:last-child,
-.organize-table td:last-child {
-  text-align: center;
-}
-
 .organize-task-row:hover {
   background: color-mix(in srgb, var(--brand) 3%, var(--surface));
 }
@@ -1725,7 +1921,7 @@ defineExpose({
   color: var(--text-muted);
 }
 
-@media (max-width: 720px) {
+@media (max-width: 768px) {
   .organize-table__target-col,
   .organize-table__mode-col {
     display: none;
@@ -1747,11 +1943,6 @@ defineExpose({
     min-width: 150px;
   }
 
-  .organize-table th:last-child,
-  .organize-table td:last-child {
-    width: 48px;
-    text-align: right;
-  }
 }
 
 .organize-plan-subtitle {
@@ -1771,64 +1962,6 @@ defineExpose({
 :deep(.modal--lg .modal__foot) {
   border-top: 1px solid var(--border);
   padding: 16px 24px 20px;
-}
-
-.modal-form {
-  --mo-control-h: 40px;
-}
-
-.modal-form :deep(.app-input) {
-  height: var(--mo-control-h);
-  padding: 0 12px;
-  box-sizing: border-box;
-  font-size: 14px;
-  line-height: 1.4;
-}
-
-.modal-form :deep(.select__trigger) {
-  height: var(--mo-control-h);
-  padding: 0 12px;
-  box-sizing: border-box;
-  font-size: 14px;
-}
-
-.mo-toggle-group {
-  display: flex;
-  height: var(--mo-control-h);
-  box-sizing: border-box;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  overflow: hidden;
-}
-
-.mo-toggle-btn {
-  flex: 1;
-  margin: 0;
-  padding: 0 12px;
-  border: none;
-  background: var(--surface-sunken);
-  color: var(--text-muted);
-  font-size: 13px;
-  line-height: 1.2;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  transition: background 0.15s ease, color 0.15s ease;
-}
-
-.mo-toggle-btn + .mo-toggle-btn {
-  border-left: 1px solid var(--border);
-}
-
-.mo-toggle-btn:hover:not(.mo-toggle-btn--active) {
-  background: color-mix(in srgb, var(--surface-sunken) 70%, var(--border));
-  color: var(--text);
-}
-
-.mo-toggle-btn--active {
-  background: linear-gradient(135deg, #4c74df, #02a6f0);
-  color: #fff;
 }
 
 .organize-plan-loading {
@@ -2201,6 +2334,10 @@ defineExpose({
   flex: 1;
   min-width: 0;
   overflow: hidden;
+}
+
+.organize-plan-group-destination {
+  margin-top: 3px;
 }
 
 .organize-plan-group-title {

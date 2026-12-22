@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"litepan/internal/accountprofile"
 	"litepan/internal/domain"
 	"litepan/internal/eventbus"
 	"litepan/internal/file"
@@ -29,6 +30,7 @@ type Options struct {
 	Playback  *playback.Service
 	Uploads   *upload.Manager
 	ReadCache *fusereadcache.Service
+	Profiles  *accountprofile.Service
 	Bus       *eventbus.Bus
 	Log       *slog.Logger
 }
@@ -42,6 +44,7 @@ type Service struct {
 	playback             *playback.Service
 	uploads              *upload.Manager
 	readCache            *fusereadcache.Service
+	profiles             *accountprofile.Service
 	bus                  *eventbus.Bus
 	log                  *slog.Logger
 	mgr                  sharefuse.Manager
@@ -65,6 +68,7 @@ func New(opts Options) *Service {
 		playback:         opts.Playback,
 		uploads:          opts.Uploads,
 		readCache:        opts.ReadCache,
+		profiles:         opts.Profiles,
 		bus:              opts.Bus,
 		log:              log,
 		startupMountDone: make(chan struct{}),
@@ -80,6 +84,7 @@ func (s *Service) rebuildManager() {
 		Uploads:   s.uploads,
 		Accounts:  s.accounts,
 		ReadCache: s.readCache,
+		Profiles:  s.profiles,
 		Log:       s.log,
 	})
 }

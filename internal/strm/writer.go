@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"litepan/internal/domain"
 )
 
 var strmSafeNameRepl = strings.NewReplacer(
@@ -82,10 +84,6 @@ func LocalRelPath(outputFolder string, relDirs []string, fileName string, isoFil
 	return filepath.Join(parts...)
 }
 
-func LegacyLocalRelPath(outputFolder string, relDirs []string, fileName string) string {
-	return LocalRelPath(outputFolder, relDirs, fileName, false)
-}
-
 func LocalStrmFileName(fileName string, isoFilenameEnabled bool) string {
 	if isoFilenameEnabled && isISOFileName(fileName) {
 		return SafeName(fileName) + ".strm"
@@ -95,52 +93,6 @@ func LocalStrmFileName(fileName string, isoFilenameEnabled bool) string {
 
 func isISOFileName(fileName string) bool {
 	return strings.EqualFold(filepath.Ext(strings.TrimSpace(fileName)), ".iso")
-}
-
-func MigrateLegacyISOStrmFile(root, outputFolder string, relDirs []string, fileName, fileID string, isoFilenameEnabled bool) (bool, error) {
-	if !isoFilenameEnabled || !isISOFileName(fileName) {
-		return false, nil
-	}
-	legacyRelPath := LegacyLocalRelPath(outputFolder, relDirs, fileName)
-	currentRelPath := LocalRelPath(outputFolder, relDirs, fileName, true)
-	if legacyRelPath == currentRelPath {
-		return false, nil
-	}
-	legacyPath := filepath.Join(root, legacyRelPath)
-	currentPath := filepath.Join(root, currentRelPath)
-	if pathHasOversizedComponent(legacyPath) || pathHasOversizedComponent(currentPath) {
-		return false, nil
-	}
-	content, err := os.ReadFile(legacyPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return false, nil
-		}
-		return false, err
-	}
-	if !strmContentReferencesFile(string(content), fileID) {
-		return false, nil
-	}
-	if _, err := os.Stat(currentPath); err == nil {
-		return true, os.Remove(legacyPath)
-	} else if !os.IsNotExist(err) {
-		return false, err
-	}
-	if err := os.MkdirAll(filepath.Dir(currentPath), 0o755); err != nil {
-		return false, err
-	}
-	if err := os.Rename(legacyPath, currentPath); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-func strmContentReferencesFile(content, fileID string) bool {
-	fileID = strings.TrimSpace(fileID)
-	if fileID == "" {
-		return false
-	}
-	return strings.Contains(content, "/"+EncodeFileKey(fileID)+"/t/")
 }
 
 func TaskOutputDir(strmDir, outputFolder string) string {
@@ -180,4 +132,135 @@ func WriteStrmFile(rootDir, relPath, content string) error {
 		return err
 	}
 	return os.WriteFile(full, []byte(content+"\n"), 0o644)
+}
+
+type strmFileAction uint8
+
+const (
+	strmFileSkip strmFileAction = iota
+	strmFileCreate
+	strmFileUpdate
+	strmFileConflict
+	strmFileTooLong
+)
+
+type strmFileWriter struct {
+	root, outputDir, baseURL, mode string
+	isoFilename, sign, migrateISO  bool
+	owners                         scanOwnership
+	recordChange                   scanChangeRecorder
+}
+
+type strmFilePlan struct {
+	relPath, url, legacyPath string
+	action                   strmFileAction
+	moveLegacy               bool
+}
+
+func (p strmFilePlan) pending() bool {
+	return p.action == strmFileCreate || p.action == strmFileUpdate || p.legacyPath != ""
+}
+
+func (w strmFileWriter) plan(item mediaCandidate) (strmFilePlan, error) {
+	plan := strmFilePlan{relPath: LocalRelPath(w.outputDir, item.relDirs, item.fileName, w.isoFilename)}
+	path := filepath.Join(w.root, plan.relPath)
+	if pathHasOversizedComponent(path) {
+		plan.action = strmFileTooLong
+		return plan, nil
+	}
+	_, err := os.Lstat(path)
+	if err != nil && !os.IsNotExist(err) {
+		return plan, err
+	}
+	exists := err == nil
+	onlyMissing := w.mode == domain.StrmScanModeIncrementalMissing
+	checkLegacy := w.migrateISO && w.isoFilename && isISOFileName(item.fileName)
+	if exists && onlyMissing && !checkLegacy {
+		return plan, nil
+	}
+
+	var current string
+	if exists {
+		value, ref, ok := w.owners.readReference(path)
+		if !ok || !w.owners.canReplace(ref, item) {
+			if !onlyMissing {
+				plan.action = strmFileConflict
+			}
+			return plan, nil
+		}
+		current = value
+	}
+	if checkLegacy {
+		legacyPath := filepath.Join(w.root, LocalRelPath(w.outputDir, item.relDirs, item.fileName, false))
+		if legacyPath != path && !pathHasOversizedComponent(legacyPath) {
+			value, ref, ok := w.owners.readReference(legacyPath)
+			if ok && ref.FileID == item.fileID && w.owners.canReplace(ref, item) {
+				plan.legacyPath = legacyPath
+				plan.moveLegacy = !exists
+				if plan.moveLegacy {
+					current = value
+				}
+			}
+		}
+	}
+
+	owners := w.owners
+	plan.url = BuildPlayURL(w.baseURL, owners.accountID, item.fileID, item.fileName, owners.token, w.sign, owners.secret)
+	switch {
+	case !exists && !plan.moveLegacy:
+		plan.action = strmFileCreate
+	case !onlyMissing && current != plan.url:
+		plan.action = strmFileUpdate
+	}
+	return plan, nil
+}
+
+func (w strmFileWriter) apply(plan strmFilePlan) (strmFileAction, error) {
+	if plan.action == strmFileConflict || plan.action == strmFileTooLong {
+		return plan.action, nil
+	}
+	if plan.legacyPath != "" {
+		var err error
+		if plan.moveLegacy {
+			err = os.Rename(plan.legacyPath, filepath.Join(w.root, plan.relPath))
+		} else {
+			err = os.Remove(plan.legacyPath)
+		}
+		if err != nil {
+			return strmFileSkip, err
+		}
+		if w.recordChange != nil {
+			oldRel, _ := filepath.Rel(w.root, plan.legacyPath)
+			if plan.moveLegacy {
+				w.recordChange(domain.StrmRunEntry{
+					Action: domain.StrmRunUpdated, Kind: "strm", Path: filepath.ToSlash(plan.relPath),
+					PreviousPath: filepath.ToSlash(oldRel), Reason: "迁移 ISO STRM 文件名",
+				})
+			} else {
+				w.recordChange.add(domain.StrmRunRemoved, "strm", oldRel, "清理旧 ISO STRM 文件名")
+			}
+		}
+	}
+	// 全量同步也重写未变化的链接。
+	if plan.action != strmFileSkip || w.mode == domain.StrmScanModeFullSync {
+		if err := WriteStrmFile(w.root, plan.relPath, plan.url); err != nil {
+			return strmFileSkip, err
+		}
+		if plan.action == strmFileCreate {
+			w.recordChange.add(domain.StrmRunCreated, "strm", plan.relPath, "")
+			return strmFileCreate, nil
+		}
+		if !plan.moveLegacy {
+			reason := "播放地址已更新"
+			if plan.action == strmFileSkip {
+				reason = "全量同步重写"
+			}
+			w.recordChange.add(domain.StrmRunUpdated, "strm", plan.relPath, reason)
+		}
+		return strmFileUpdate, nil
+	}
+	if plan.legacyPath != "" {
+		return strmFileUpdate, nil
+	}
+	return strmFileSkip, nil
 }

@@ -96,6 +96,7 @@ type DrawerForm = {
   max_gb: number;
   retention_days: number;
   eviction_policy: "lru" | "large_file";
+  read_cache_root: string;
 };
 
 const {
@@ -111,6 +112,7 @@ const {
   max_gb: 10,
   retention_days: 7,
   eviction_policy: "lru",
+  read_cache_root: "",
 });
 
 const readCacheStats = reactive({
@@ -129,6 +131,7 @@ const editingId = ref<number | null>(null);
 const form = reactive({
   name: "",
   mount_point: "",
+  volume_label: "",
   account_id: 0,
   root_item_id: "",
   root_path: "",
@@ -141,10 +144,6 @@ const form = reactive({
 });
 
 const mountRoot = computed(() => status.value?.mount_root || "/app/mounts");
-
-const readCacheUsageText = computed(() => {
-  return `${formatSize(readCacheStats.used_bytes)} / ${formatSize(readCacheStats.limit_bytes)}`;
-});
 
 const readCacheRootPath = computed(() => readCacheStats.root_path || "/app/data/fuse_read_cache");
 
@@ -172,6 +171,7 @@ function applyReadCache(cfg: FuseReadCacheConfig) {
   drawerForm.max_gb = cfg.max_gb;
   drawerForm.retention_days = cfg.retention_days;
   drawerForm.eviction_policy = cfg.eviction_policy === "large_file" ? "large_file" : "lru";
+  drawerForm.read_cache_root = cfg.root_path || "";
   readCacheStats.used_bytes = cfg.used_bytes;
   readCacheStats.limit_bytes = cfg.limit_bytes;
   readCacheStats.block_count = cfg.block_count;
@@ -222,6 +222,7 @@ async function saveDrawerSettings() {
         max_gb: Number(drawerForm.max_gb),
         retention_days: Number(drawerForm.retention_days),
         eviction_policy: drawerForm.eviction_policy,
+        root_path: drawerForm.read_cache_root,
       }),
     );
     snapshotDrawerForm();
@@ -320,6 +321,7 @@ function openEdit(row: FuseMount) {
   editingId.value = row.id ?? null;
   form.name = row.name;
   form.mount_point = row.mount_point || "";
+  form.volume_label = row.volume_label || "";
   form.account_id = row.account_id;
   form.root_item_id =
     (row.root_item_id || "").trim() ||
@@ -419,6 +421,7 @@ async function submitForm() {
       root_item_id: form.root_item_id,
       root_path: form.root_path,
       mount_point: mountPoint,
+      volume_label: form.volume_label.trim(),
       read_only: true,
       auto_mount: form.auto_mount,
       uid: Number(form.uid),
@@ -473,6 +476,7 @@ function mountPayload(row: FuseMount, autoMount?: boolean) {
     root_item_id: row.root_item_id,
     root_path: row.root_path,
     mount_point: row.mount_point,
+    volume_label: row.volume_label || "",
     read_only: row.read_only,
     auto_mount: autoMount ?? row.auto_mount,
     uid: row.uid,
@@ -580,7 +584,8 @@ defineExpose({
       :mount-total="mounts.length"
       :mounted-count="mountedCount"
       :error-count="errorMountCount"
-      :read-cache-usage="readCacheUsageText"
+      :read-cache-usage="formatSize(readCacheStats.used_bytes)"
+      :read-cache-capacity="formatSize(readCacheStats.limit_bytes)"
       :read-cache-blocks="readCacheStats.block_count"
       :service-enabled="Boolean(status?.enabled)"
       :cache-limit-text="readCacheLimitText"
@@ -607,7 +612,7 @@ defineExpose({
             <th class="fuse-mount-table__source-col">源目录</th>
             <th class="fuse-mount-table__path-col">容器路径</th>
             <th class="fuse-mount-table__auto-col">自动挂载</th>
-            <th class="fuse-mount-table__actions">操作</th>
+            <th class="fuse-mount-table__actions admin-table__actions">操作</th>
           </tr>
         </thead>
         <tbody ref="fuseMountList">
@@ -732,6 +737,14 @@ defineExpose({
               </div>
             </template>
           </InputActionField>
+        </FormField>
+
+        <FormField label="盘符名称（可选）">
+          <AppInput
+            v-model="form.volume_label"
+            placeholder="挂载后在“此电脑”中显示的盘名称，如 网盘S；留空则使用默认卷标"
+            maxlength="32"
+          />
         </FormField>
 
         <FormField label="源目录">
@@ -924,19 +937,23 @@ defineExpose({
               </div>
             </template>
           </SettingsRow>
-          <SettingsRow>
+          <SettingsRow
+            :show-changed-badge="true"
+            :changed="isDrawerFieldChanged('read_cache_root')"
+          >
             <template #info>
               <div class="settings-row__label">
                 <span>缓存目录</span>
                 <SettingsHelpTooltip title="缓存目录说明">
-                  <p>读缓存块写入的容器内路径，默认为 <code>{{ readCacheRootPath }}</code>。</p>
-                  <p>请在 Docker Compose 中将该目录映射到宿主机，以便持久化并在需要时手动清理。</p>
+                  <p>读缓存块写入的目录，默认 <code>{{ readCacheRootPath }}</code>；可改为任意盘符/绝对路径（例如 <code>D:\fuse_cache</code>）。留空则恢复默认。</p>
+                  <p>与上方"挂载根目录"不同：挂载根目录是挂载点所在父目录，缓存目录是读缓存数据落盘位置。</p>
+                  <p><strong>修改后需重启 LitePan 才生效。</strong></p>
                 </SettingsHelpTooltip>
               </div>
             </template>
             <template #control>
               <InputActionField>
-                <AppInput class="fuse-mount-root-input" :model-value="readCacheRootPath" readonly />
+                <AppInput v-model="drawerForm.read_cache_root" placeholder="留空使用默认 data/fuse_read_cache" />
               </InputActionField>
             </template>
           </SettingsRow>
@@ -1073,7 +1090,7 @@ defineExpose({
   cursor: not-allowed;
 }
 
-@media (max-width: 720px) {
+@media (max-width: 768px) {
   .fuse-mount-table__source-col,
   .fuse-mount-table__path-col {
     display: none;
@@ -1095,11 +1112,6 @@ defineExpose({
     text-align: center;
   }
 
-  .fuse-mount-table th:last-child,
-  .fuse-mount-table td:last-child {
-    width: 48px;
-    text-align: right;
-  }
 }
 
 .fuse-form {

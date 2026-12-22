@@ -9,6 +9,7 @@ import (
 	"litepan/internal/apikey"
 	"litepan/internal/domain"
 	"litepan/internal/embyproxy"
+	"litepan/internal/eventbus"
 	filesvc "litepan/internal/file"
 	"litepan/internal/fnosproxy"
 	"litepan/internal/mediaorganize"
@@ -30,8 +31,11 @@ type Service struct {
 
 	mu            sync.Mutex
 	started       bool
+	stopping      bool
 	appCtx        context.Context
+	stopApp       context.CancelFunc
 	runningRuleID int64
+	runDone       chan struct{}
 	runningStep   map[int64]map[string]any
 	pendingRuns   []queuedRun
 	pendingCount  map[int64]int
@@ -118,6 +122,7 @@ type WebhookEvent struct {
 type queuedRun struct {
 	ruleID        int64
 	triggerSource string
+	organize      *eventbus.MediaOrganizeCompleted
 }
 
 func New(opts Options) *Service {
@@ -183,7 +188,7 @@ func (s *Service) ManagedStrmTaskIDs(ctx context.Context) (map[int64]struct{}, e
 			if action.Type != domain.AutomationActionStrm {
 				continue
 			}
-			taskID := int64(anyInt(action.Params["task_id"]))
+			taskID := parseStrmScanParams(action.Params).taskID
 			if taskID > 0 {
 				out[taskID] = struct{}{}
 			}
@@ -284,18 +289,18 @@ func (s *Service) ToggleRule(ctx context.Context, id int64) (RuleView, error) {
 	if err != nil {
 		return RuleView{}, err
 	}
-	if row.Status == domain.AutomationStatusRunning {
-		row.Status = domain.AutomationStatusPaused
-		row.NextRunAt = time.Time{}
-	} else {
-		row.Status = domain.AutomationStatusRunning
-		row.NextRunAt = computeNextRun(row.TriggerType, decodeMap(row.TriggerConfig), time.Now())
-		if row.TriggerType == domain.AutomationTriggerWebhook {
-			row.NextRunAt = time.Time{}
-		}
+	status := domain.AutomationStatusPaused
+	var nextRunAt time.Time
+	if row.Status != domain.AutomationStatusRunning {
+		status = domain.AutomationStatusRunning
+		nextRunAt = computeNextRun(row.TriggerType, decodeMap(row.TriggerConfig), time.Now())
 	}
-	if err := s.rules.Update(ctx, row); err != nil {
+	updated, err := s.rules.UpdateSchedule(ctx, row, status, nextRunAt)
+	if err != nil {
 		return RuleView{}, err
+	}
+	if !updated {
+		return RuleView{}, domain.Errorf(domain.CodeValidation, "规则状态或调度已变化，请刷新后重试")
 	}
 	return s.GetRule(ctx, id)
 }

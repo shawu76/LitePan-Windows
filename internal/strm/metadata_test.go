@@ -350,6 +350,66 @@ type metadataFilesStub struct {
 	mutationMarked bool
 }
 
+func TestMetadataSyncDoesNotReuploadStaleSidecars(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "任务")
+	if err := os.MkdirAll(filepath.Join(dir, "Subs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"E01.strm", "E01.nfo", "E01-thumb.jpg", "E01.4K.strm", "E02.strm", "poster.jpg", "E02.nfo", "Subs/E01.zh.ass", "Subs/E01.4K.zh.ass"} {
+		if err := os.WriteFile(filepath.Join(dir, name), ownedTestSTRM(name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seen := map[string]struct{}{"任务/E02.strm": {}, "任务/E01.4K.strm": {}}
+	scopes := []cleanupScope{{recursive: true}}
+	plan, err := scanCleanup(t.Context(), root, "任务", scopes, seen, nil, nil, testCleanupOwnership.owns, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := &metadataFilesStub{}
+	var changes []domain.StrmRunEntry
+	req := metadataSyncRequest{
+		AccountID: 1, Root: root, OutputFolder: "任务", Mode: MetadataSyncBidirectional, Files: files,
+		Extensions: map[string]struct{}{"nfo": {}, "jpg": {}, "ass": {}},
+		Directories: map[string]metadataDirectory{
+			"": {parentID: "season"}, "Subs": {parentID: "subs", relDirs: []string{"Subs"}},
+		},
+		Subdirs:      parseMetadataSubdirectories("Subs"),
+		recordChange: func(entry domain.StrmRunEntry) { changes = append(changes, entry) },
+		StaleSTRM: func(rel string) bool {
+			_, ok := plan.stale[filepath.ToSlash(rel)]
+			return ok
+		},
+	}
+	result, err := syncMetadata(t.Context(), req)
+	if err != nil || result.Uploaded != 3 || result.Deleted != 1 {
+		t.Fatalf("同步结果=%+v，已上传=%+v，错误=%v", result, files.uploads, err)
+	}
+	for _, upload := range files.uploads {
+		switch upload.FileName {
+		case "E02.nfo", "poster.jpg", "E01.4K.zh.ass":
+		default:
+			t.Fatalf("误回传 %q", upload.FileName)
+		}
+	}
+	if len(changes) != 4 || changes[3].Action != domain.StrmRunRemoved || changes[3].Path != "任务/Subs/E01.zh.ass" {
+		t.Fatalf("元数据账单错误：%+v", changes)
+	}
+	if _, err := plan.apply(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"E01.strm", "E01.nfo", "E01-thumb.jpg", "Subs/E01.zh.ass"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Fatalf("过期附件 %s 仍在本地：%v", name, err)
+		}
+	}
+	nextPlan, err := buildMetadataSyncPlan(t.Context(), req)
+	if err != nil || len(nextPlan.uploads) != 3 {
+		t.Fatalf("第二次扫描不应重新发现过期附件：%+v，错误=%v", nextPlan, err)
+	}
+}
+
 func (s *metadataFilesStub) List(_ context.Context, _ int64, parentID string, _ bool) ([]domain.FileItem, error) {
 	return append([]domain.FileItem(nil), s.remote[parentID]...), nil
 }
@@ -517,6 +577,45 @@ func TestCloudPrimarySkipsCleanupWhenCloudDownloadIsIncomplete(t *testing.T) {
 	}
 	if _, err := os.Stat(localOnly); err != nil {
 		t.Fatalf("云端下载未完成时本地文件应保留: %v", err)
+	}
+}
+
+func TestMetadataSubdirectorySyncPolicies(t *testing.T) {
+	root := t.TempDir()
+	dirs := make(map[string]metadataDirectory)
+	for _, name := range []string{"Subs", "Other"} {
+		relDirs := []string{"Season 01", name}
+		recordMetadataDirectory(dirs, "remote-"+name, relDirs)
+		localDir := localTaskDir(root, "任务", relDirs)
+		if err := os.MkdirAll(localDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(localDir, "local.ass"), []byte("subtitle"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dirs = filterMetadataDirectories(dirs, map[string]bool{dirKey([]string{"Season 01"}): true}, nil, false, parseMetadataSubdirectories("Subs"))
+	for _, mode := range []string{MetadataSyncLocalPrimary, MetadataSyncCloudPrimary, MetadataSyncBidirectional} {
+		plan, err := buildMetadataSyncPlan(t.Context(), metadataSyncRequest{Root: root, OutputFolder: "任务", Mode: mode, Extensions: parseExtensions("ass"), Directories: dirs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantUploads, wantDeletes := 0, 0
+		if mode == MetadataSyncCloudPrimary {
+			wantDeletes = 1
+		}
+		if mode == MetadataSyncBidirectional {
+			wantUploads = 1
+		}
+		if len(plan.uploads) != wantUploads || len(plan.deletes) != wantDeletes {
+			t.Fatalf("模式=%s，计划=%+v", mode, plan)
+		}
+		if len(plan.uploads) > 0 && plan.uploads[0].parentID != "remote-Subs" {
+			t.Fatal("字幕应上传到原字幕子目录")
+		}
+		if len(plan.deletes) > 0 && plan.deletes[0].relPath != "任务/Season 01/Subs/local.ass" {
+			t.Fatal("不应清理未选中子目录")
+		}
 	}
 }
 

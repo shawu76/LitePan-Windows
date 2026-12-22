@@ -23,7 +23,7 @@
                 <th class="col-flow">执行流程</th>
                 <th class="col-last">上次结果</th>
                 <th class="col-next">下次执行</th>
-                <th class="col-op">操作</th>
+                <th class="col-op admin-table__actions">操作</th>
               </tr>
             </thead>
             <tbody ref="automationRuleList">
@@ -31,7 +31,7 @@
                 <td colspan="5" class="empty-cell">加载中...</td>
               </tr>
               <tr v-else-if="rules.length === 0">
-                <td colspan="5" class="empty-cell">还没有自动联动，点右上角「新增联动」创建第一条规则</td>
+                <td colspan="5" class="empty-cell">还没有自动联动，点击「新增联动」创建第一条规则</td>
               </tr>
               <tr v-for="rule in rules" v-else :key="rule.id" class="automation-row" :class="{ 'is-running': rule.is_running }" :data-dust-key="`automation-rule-${rule.id}`">
                 <td>
@@ -121,7 +121,7 @@
               <div v-else-if="runs.length === 0" class="runs-drawer-empty">暂无运行记录</div>
               <ul v-else class="runs-list">
                 <li v-for="run in runs" :key="run.id" class="runs-item" :class="run.status">
-                  <button type="button" class="runs-card-head" @click="toggleRunExpanded(run.id)">
+                  <button type="button" class="runs-card-head" :title="run.message" @click="toggleRunExpanded(run.id)">
                     <span class="runs-item-name">{{ ruleNameById(run.rule_id) }}</span>
                     <span class="runs-status-mini" :class="run.status">{{ runStatusText(run.status) }}</span>
                     <SvgIcon name="chevron-down" size="1em" class="runs-expand-ico" :class="{ open: isRunExpanded(run.id) }" />
@@ -139,6 +139,7 @@
                       </div>
                     </li>
                   </ul>
+                  <p v-else-if="isRunExpanded(run.id) && run.message" class="runs-steps runs-step-msg">{{ run.message }}</p>
                 </li>
               </ul>
             </div>
@@ -456,6 +457,20 @@
               <div class="field-tip">该账号中，目标为此目录或其任意子目录的离线任务完成后触发。</div>
             </div>
           </template>
+          <template v-else-if="form.trigger_type === 'organize_completed'">
+            <div class="cfg-row">
+              <label>整理任务</label>
+              <AppSelect v-model="form.trigger_config.task_id" :options="organizeTaskOptions" placeholder="请选择整理任务" />
+            </div>
+            <div class="cfg-row">
+              <label>允许异常比例</label>
+              <div class="input-with-suffix">
+                <input v-model.number="form.trigger_config.max_risk_percent" type="number" class="ctrl" min="0" max="100">
+                <span>%</span>
+              </div>
+              <div class="field-tip">手动整理实际产生变更，且异常比例未超过上限时触发。已整理等正常跳过不计入异常。</div>
+            </div>
+          </template>
           <template v-else-if="form.trigger_type === 'advanced'">
             <div class="cfg-row">
               <label>执行周期</label>
@@ -655,6 +670,8 @@ import '@/styles/admin-table.css'
 import SvgIcon from "@/components/icons/SvgIcon.vue";
 
 const viewMode = ref('list')
+const openingBuilder = ref(false)
+const canOpenBuilder = computed(() => viewMode.value === 'list' && !openingBuilder.value)
 const loading = ref(false)
 const saving = ref(false)
 const editingRule = ref(null)
@@ -746,7 +763,8 @@ const triggerGroups = [
     name: '事件触发',
     items: [
       { value: 'external_event', label: '第三方通知', icon: 'plug', desc: '外部程序调用 Webhook 接口时触发' },
-      { value: 'offline_download', label: '离线下载完成', icon: 'cloud-arrow-down', desc: '指定目录或其子目录中的离线任务完成后触发' }
+      { value: 'offline_download', label: '离线下载完成', icon: 'cloud-arrow-down', desc: '指定目录或其子目录中的离线任务完成后触发' },
+      { value: 'organize_completed', label: '整理完成', icon: 'folder-tree', desc: '手动完成指定整理任务且结果达标后触发' }
     ]
   }
 ]
@@ -1005,6 +1023,11 @@ const triggerNodeTitle = computed(() => {
   if (form.trigger_type === 'offline_download') {
     return triggerReady.value ? `离线下载完成：${offlineDownloadDirectoryLabel.value}` : '离线下载完成'
   }
+  if (form.trigger_type === 'organize_completed') {
+    return form.trigger_config.task_id
+      ? `整理完成：${findTaskLabel('organize', form.trigger_config.task_id)}`
+      : '整理完成'
+  }
   return form.trigger_config.time ? `每天 ${form.trigger_config.time}` : '每天定时'
 })
 
@@ -1019,6 +1042,8 @@ const triggerNodeSub = computed(() => (
     ? externalEventSubtitle.value
     : form.trigger_type === 'offline_download'
     ? '任务目标位于所选目录或其子目录时触发'
+    : form.trigger_type === 'organize_completed'
+    ? `允许异常比例 ${form.trigger_config.max_risk_percent}%`
     : '每天到点自动启动联动'
 ))
 
@@ -1066,6 +1091,11 @@ const triggerReady = computed(() => {
   if (form.trigger_type === 'offline_download') {
     return Number(form.trigger_config.account_id || 0) > 0 && Boolean(String(form.trigger_config.path || '').trim())
   }
+  if (form.trigger_type === 'organize_completed') {
+    const { task_id, max_risk_percent } = form.trigger_config
+    return organizeTaskOptions.value.some(task => task.value === task_id) &&
+      Number.isInteger(max_risk_percent) && max_risk_percent >= 0 && max_risk_percent <= 100
+  }
   return false
 })
 const primaryActionReady = computed(() => Boolean(form.actions[0]))
@@ -1075,7 +1105,7 @@ const configCanApply = computed(() => {
   if (configMode.value === 'trigger' && form.trigger_type === 'external_event') {
     return Boolean(String(form.trigger_config.event || '').trim())
   }
-  if (configMode.value === 'trigger' && form.trigger_type === 'offline_download') {
+  if (configMode.value === 'trigger' && ['offline_download', 'organize_completed'].includes(form.trigger_type)) {
     return triggerReady.value
   }
   if (configMode.value === 'trigger' && form.trigger_type === 'advanced') {
@@ -1092,6 +1122,7 @@ const configTitle = computed(() => {
     if (form.trigger_type === 'advanced') return '高级定时'
     if (form.trigger_type === 'external_event') return '第三方通知'
     if (form.trigger_type === 'offline_download') return '离线下载完成'
+    if (form.trigger_type === 'organize_completed') return '整理完成'
     return '本次触发时间 + 间隔'
   }
   return configAction.value ? actionLabel(configAction.value) : '配置动作'
@@ -1194,7 +1225,16 @@ const resetForm = () => {
 }
 
 const openBuilder = async (rule = null) => {
-  await loadOptionsOnly()
+  if (!canOpenBuilder.value) return
+  openingBuilder.value = true
+  try {
+    await loadOptionsOnly()
+  } catch (error) {
+    toast.error('加载联动选项失败: ' + getApiErrorMessage(error, '请稍后重试'))
+    return
+  } finally {
+    openingBuilder.value = false
+  }
   editingRule.value = rule
   resetForm()
   if (rule) {
@@ -1228,7 +1268,7 @@ const setTriggerType = (type) => {
   } else if (type === 'external_event') {
     form.trigger_config.time = ''
     form.trigger_config.start_time = ''
-  } else if (type === 'offline_download') {
+  } else if (type === 'offline_download' || type === 'organize_completed') {
     form.trigger_config.time = ''
     form.trigger_config.start_time = ''
   }
@@ -1490,6 +1530,8 @@ const applyConfig = () => {
       toast.warning('请输入通知名称')
     } else if (configMode.value === 'trigger' && form.trigger_type === 'offline_download') {
       toast.warning('请选择离线下载监控目录')
+    } else if (configMode.value === 'trigger' && form.trigger_type === 'organize_completed') {
+      toast.warning('请选择整理任务，并填写 0 到 100 的异常比例')
     } else if (configMode.value === 'trigger' && form.trigger_type === 'advanced') {
       toast.warning('请选择执行周期和触发时间')
     } else if (configMode.value === 'action') {
@@ -1707,7 +1749,7 @@ const normalizeActionConditions = () => {
 const buildPayload = () => ({
   name: form.name.trim(),
   trigger_type: form.trigger_type === 'external_event' ? 'webhook' : form.trigger_type,
-  trigger_config: serializeAutomationTriggerConfig(form.trigger_config),
+  trigger_config: serializeAutomationTriggerConfig(form.trigger_config, form.trigger_type),
   status: form.status,
   actions: form.actions.filter(Boolean).map((action, index) => ({
     id: action.id,
@@ -1873,6 +1915,9 @@ const triggerLabel = (rule) => {
     const accountName = String(config.account_name || '').trim() || '网盘'
     return `离线下载完成：${accountName} · ${config.path || '/'}`
   }
+  if (rule.trigger_type === 'organize_completed') {
+    return `整理完成：${findTaskLabel('organize', config.task_id)}`
+  }
   return `每天 ${config.time || '00:00'}`
 }
 
@@ -2013,6 +2058,7 @@ const runSourceLabel = (source) => {
   if (source === 'manual') return '手动'
   if (source === 'external_event' || source === 'webhook') return '第三方'
   if (source === 'offline_download') return '离线下载'
+  if (source === 'organize_completed') return '整理完成'
   return '定时'
 }
 
@@ -2139,6 +2185,7 @@ onBeforeUnmount(() => {
 })
 
 defineExpose({
+  canOpenBuilder,
   openCreate: () => openBuilder()
 })
 </script>
@@ -2561,10 +2608,6 @@ defineExpose({
 .col-last { width: 10%; }
 .col-next { width: 13%; }
 .col-op { width: 20%; }
-
-.automation-table th.col-op {
-  text-align: center;
-}
 
 .next-cell {
   white-space: nowrap;
@@ -3571,16 +3614,30 @@ defineExpose({
   }
 }
 
-@media (max-width: 720px) {
-  /* 手机小屏：隐藏最长的「执行流程」列，缩短横向滚动距离 */
+@media (max-width: 768px) {
   .automation-table {
-    min-width: 480px;
+    min-width: 0;
   }
 
   .automation-table .col-flow,
   .automation-row .flow-cell {
     display: none;
   }
+
+  .automation-table :is(th, td):not(.admin-table__actions) {
+    padding-inline: 7px;
+  }
+
+  .col-name { width: auto; }
+  .col-last { width: 31%; }
+  .col-next { width: 29%; }
+
+  .next-cell {
+    font-size: 12px;
+    white-space: normal;
+  }
+
+  .rule-desc { overflow-wrap: anywhere; }
 }
 
 </style>

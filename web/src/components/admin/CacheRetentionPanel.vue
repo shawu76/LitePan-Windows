@@ -27,13 +27,11 @@ import {
   type CacheRetentionTaskInput,
   type RetentionRunResult,
 } from "@/api/cacheRetention";
-import FormField from "@/components/base/FormField.vue";
 import AppButton from "@/components/base/AppButton.vue";
-import AppInput from "@/components/base/AppInput.vue";
-import AppModal from "@/components/base/AppModal.vue";
+import TaskTileDialog from "@/components/admin/TaskTileDialog.vue";
+import TaskAccountLogo from "@/components/admin/TaskAccountLogo.vue";
 import AppSelect from "@/components/base/AppSelect.vue";
 import TimeWindowField from "@/components/base/TimeWindowField.vue";
-import AccountFolderField from "@/components/admin/AccountFolderField.vue";
 import AdminEmptyState from "@/components/admin/AdminEmptyState.vue";
 import AdminEnableToggle from "@/components/admin/AdminEnableToggle.vue";
 import AdminRunStatusCell from "@/components/admin/AdminRunStatusCell.vue";
@@ -85,18 +83,21 @@ const executingIds = ref<number[]>([]);
 const pendingIds = ref<number[]>([]);
 
 const statsTotal = computed(() => tasks.value.length);
-const statsRunning = computed(() => tasks.value.filter((t) => t.status === "running").length);
+const statsEnabled = computed(() => tasks.value.filter((t) => t.status === "running" && t.last_refresh_status !== "error").length);
 const statsError = computed(() => tasks.value.filter((t) => t.last_refresh_status === "error").length);
 
 watch(
-  [statsTotal, statsRunning, statsError],
+  [statsTotal, statsEnabled, statsError],
   () => {
-    emit("stats", { total: statsTotal.value, enabled: statsRunning.value, error: statsError.value });
+    emit("stats", { total: statsTotal.value, enabled: statsEnabled.value, error: statsError.value });
   },
   { immediate: true },
 );
 
 const activeAccounts = computed(() => accounts.value.filter((a) => a.is_active));
+const selectedSourceAccount = computed(
+  () => accounts.value.find((account) => account.id === form.account_id) ?? null,
+);
 
 const dialogOpen = ref(false);
 const editingId = ref<number | null>(null);
@@ -128,7 +129,11 @@ const emptyForm = (): TaskForm => ({
 
 const form = reactive(emptyForm());
 
-const scanDepthOptions = SCAN_DEPTH_OPTIONS.map((o) => ({ value: o.value, label: o.label }));
+const scanDepthOptions = SCAN_DEPTH_OPTIONS.map((o) => ({
+  value: o.value,
+  label: o.label,
+  description: o.value === 1 ? "仅扫描所选目录" : `含所选目录及其下方 ${o.value - 1} 层`,
+}));
 
 const { display: sourceDirDisplay, title: sourceDirTitle } = useAccountPathLabel({
   accountId: computed(() => form.account_id),
@@ -563,7 +568,7 @@ defineExpose({
             <tr>
               <th>目录信息</th>
               <th>最后刷新</th>
-              <th class="retention-table__actions">操作</th>
+              <th class="retention-table__actions admin-table__actions">操作</th>
             </tr>
           </thead>
           <tbody ref="retentionTaskList">
@@ -650,52 +655,74 @@ defineExpose({
 
     </template>
 
-    <AppModal
+    <TaskTileDialog
       :open="dialogOpen"
-      size="account"
-      :title="editingId ? '修改目录' : '添加目录'"
+      :title="editingId ? '修改缓存任务' : '添加缓存任务'"
+      banner-title="缓存任务"
+      banner-sub="CACHE SYNC"
+      :min-height="400"
       @close="dialogOpen = false"
     >
-      <div class="retention-form">
-        <FormField label="选择账号及目录">
-          <AccountFolderField
-            :display="sourceDirDisplay"
-            :title="sourceDirTitle"
-            @browse="pickerOpen = true"
+      <div class="task-tile-form">
+        <div class="task-tile task-tile--source" @click="pickerOpen = true">
+          <span class="task-tile__icon" aria-hidden="true">
+            <TaskAccountLogo v-if="selectedSourceAccount" :account="selectedSourceAccount" />
+            <svg v-else viewBox="0 0 16 16">
+              <path d="M1.8 4.2h4l1.3 1.5h7.1v6.5c0 .6-.5 1.1-1.1 1.1H2.9c-.6 0-1.1-.5-1.1-1.1V4.2Z" />
+              <path d="M1.8 4.2V3.1c0-.6.5-1.1 1.1-1.1h3.3l1.3 1.5h5.2c.6 0 1.1.5 1.1 1.1v1.1" />
+            </svg>
+          </span>
+          <span class="task-tile__main">
+            <span class="task-tile__label">数据来源</span>
+            <button
+              type="button"
+              class="task-tile__source"
+              :title="sourceDirTitle || '选择账号及目录'"
+              @click="pickerOpen = true"
+            >
+              {{ sourceDirDisplay || "选择账号及目录" }}
+            </button>
+          </span>
+          <button type="button" class="task-tile__change" @click="pickerOpen = true">更改</button>
+        </div>
+
+        <div class="task-tile">
+          <span class="task-tile__label">扫描层级</span>
+          <AppSelect v-model="form.scan_depth" :options="scanDepthOptions" variant="cards" aria-label="扫描层级" />
+        </div>
+
+        <label class="task-tile task-tile--number">
+          <span class="task-tile__label">额外间隔（ms）</span>
+          <span class="task-tile__number">
+            <input v-model.number="form.api_interval" type="number" min="0" max="5000" aria-label="额外 API 间隔（毫秒）" />
+          </span>
+        </label>
+
+        <label class="task-tile task-tile--number">
+          <span class="task-tile__label">刷新间隔（分钟）</span>
+          <span class="task-tile__number">
+            <input v-model.number="form.refresh_interval" type="number" min="1" max="1440" aria-label="刷新间隔（分钟）" />
+          </span>
+        </label>
+
+        <div class="task-tile task-tile--clickable">
+          <span class="task-tile__label">执行计划</span>
+          <TimeWindowField
+            :display="timeWindowDisplay"
+            :start-time="form.time_start"
+            :end-time="form.time_end"
+            :all-day="form.time_window_mode === 'always'"
+            @confirm="onTimeWheelConfirm"
           />
-        </FormField>
-
-        <div class="retention-form__row">
-          <FormField label="扫描层级">
-            <AppSelect v-model="form.scan_depth" :options="scanDepthOptions" />
-          </FormField>
-          <FormField label="API 额外补偿间隔（毫秒）">
-            <AppInput v-model="form.api_interval" type="number" min="0" max="5000" />
-          </FormField>
         </div>
 
-        <div class="retention-form__row">
-          <FormField label="刷新间隔（分钟）">
-            <AppInput v-model="form.refresh_interval" type="number" min="1" max="1440" />
-          </FormField>
-          <FormField label="执行时间段">
-            <TimeWindowField
-              :display="timeWindowDisplay"
-              :start-time="form.time_start"
-              :end-time="form.time_end"
-              :all-day="form.time_window_mode === 'always'"
-              @confirm="onTimeWheelConfirm"
-            />
-          </FormField>
-        </div>
       </div>
-
       <template #footer>
         <AppButton type="button" variant="primary" :disabled="submitting" @click="submitTask">
           {{ submitting ? "保存中…" : editingId ? "更新配置" : "保存配置" }}
         </AppButton>
       </template>
-    </AppModal>
+    </TaskTileDialog>
 
     <FolderPickerModal
       :open="pickerOpen"
@@ -807,19 +834,7 @@ defineExpose({
   gap: 8px;
 }
 
-.retention-form {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
-.retention-form__row {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 16px;
-}
-
-@media (max-width: 720px) {
+@media (max-width: 768px) {
   .retention-col-info {
     width: auto;
   }
@@ -837,17 +852,6 @@ defineExpose({
     padding: 10px 8px;
   }
 
-  /* 窄屏下操作列收成图标宽度，因此改为右对齐 */
-  .retention-table th:last-child,
-  .retention-table td:last-child {
-    width: 48px;
-    text-align: right;
-  }
-
-  .retention-table__action-cell {
-    padding-right: 8px;
-  }
-
   .retention-name {
     gap: 6px;
   }
@@ -856,8 +860,5 @@ defineExpose({
     display: none;
   }
 
-  .retention-form__row {
-    grid-template-columns: 1fr;
-  }
 }
 </style>

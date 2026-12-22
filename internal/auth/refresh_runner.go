@@ -54,8 +54,8 @@ func (s *Service) refreshUnlocked(ctx context.Context, accountID int64, caller d
 			return driver.RefreshSuccess, nil
 		}
 		err := domain.Errorf(domain.CodeAuthExpired, "该账号不支持自动续期，请更新认证信息")
-		s.recordRefreshFailure(ctx, accountID, driver.RefreshFatal, caller, err)
-		return driver.RefreshFatal, err
+		s.recordRefreshFailure(ctx, accountID, driver.RefreshRetryable, caller, err)
+		return driver.RefreshRetryable, err
 	}
 	// 初始化已换取凭据，不紧接着再刷新一遍。
 	if scope := s.scope(ctx, accountID); scope != nil && scope.persisted.Load() {
@@ -100,18 +100,18 @@ func (s *Service) applyAccountSchedule(ctx context.Context, accountID int64, st 
 	if s.accounts != nil {
 		if acc, aerr := s.accounts.Get(ctx, accountID); aerr == nil && acc != nil {
 			if drv, ok := driver.New(acc.DriverType); ok {
-				s.applyTokenSchedule(drv, st)
+				s.applyTokenSchedule(drv, st, true)
 			}
 		}
 	}
 }
 
-func (s *Service) applyTokenSchedule(drv driver.Driver, st *domain.AuthState) {
+func (s *Service) applyTokenSchedule(drv driver.Driver, st *domain.AuthState, persisted bool) {
 	cfg := drv.Config()
 	now := s.now()
 	switch cfg.AuthType {
 	case driver.AuthToken:
-		if cfg.TokenLifetime > 0 {
+		if cfg.TokenLifetime > 0 && (!persisted || st.TokenExpires.IsZero()) {
 			st.TokenExpires = now.Add(cfg.TokenLifetime)
 		}
 	case driver.AuthCookie:

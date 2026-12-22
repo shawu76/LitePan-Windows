@@ -79,7 +79,7 @@ func wireServices(cfg config.Config, logs *logx.Manager, st *storeBundle, core *
 	retentionSvc, retentionCoord := wireCacheRetention(st, fileSvc, core.cache, core.bus, logs)
 	aiOrganizeSvc := aiorganize.New(st.settings)
 	classifyOrganizeSvc := classifyorganize.New(st.settings)
-	mediaOrganizeSvc := wireMediaOrganize(st, fileSvc, logs, cfg.DataDir, aiOrganizeSvc, classifyOrganizeSvc)
+	mediaOrganizeSvc := wireMediaOrganize(st, fileSvc, logs, cfg.DataDir, core.bus, aiOrganizeSvc, classifyOrganizeSvc)
 	strmScrapeSvc := strmscrape.New(strmscrape.Options{
 		Strm:     strmSvc,
 		Settings: st.settings,
@@ -107,6 +107,7 @@ func wireServices(cfg config.Config, logs *logx.Manager, st *storeBundle, core *
 	})
 	cloudShareSvc := cloudshare.New(core.exec)
 	fusemount.ApplyConfiguredMountRoot(context.Background(), st.store.Configs)
+	accountProfileSvc := accountprofile.New(core.exec)
 	fuseSvc := fusemount.New(fusemount.Options{
 		Repo:      st.store.FuseMounts,
 		Configs:   st.store.Configs,
@@ -115,6 +116,7 @@ func wireServices(cfg config.Config, logs *logx.Manager, st *storeBundle, core *
 		Files:     fileSvc,
 		Playback:  playbackSvc,
 		ReadCache: fuseReadCache,
+		Profiles:  accountProfileSvc,
 		Bus:       core.bus,
 		Log:       logs.For(logx.ModuleSystem),
 	})
@@ -143,7 +145,6 @@ func wireServices(cfg config.Config, logs *logx.Manager, st *storeBundle, core *
 			return domain.NormalizeOAuthServerURL(st.settings.String(settings.KeyOAuthServerURL))
 		},
 	})
-	accountProfileSvc := accountprofile.New(core.exec)
 	quarktvSvc := quarktv.New(quarktv.Options{
 		Settings:       st.settings,
 		Bindings:       st.store.QuarkTVBindings,

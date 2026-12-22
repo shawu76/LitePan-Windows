@@ -34,17 +34,45 @@ func fillVirtualStatfs(out *fuse.StatfsOut) {
 	out.NameLen = 255
 }
 
-func (*cloudDir) Statfs(_ context.Context, out *fuse.StatfsOut) syscall.Errno {
+// fillAccountStatfs 优先按网盘账号真实容量填充 statfs；
+// 资料不可用（store 为空、未命中或 TotalBytes<=0）时回退虚拟容量，保证文件管理器写入前检查仍可用。
+func fillAccountStatfs(out *fuse.StatfsOut, store AccountProfileStore, accountID int64) {
+	if store != nil {
+		if p, ok := store.Get(accountID); ok && p.TotalBytes > 0 {
+			fillCapacityStatfs(out, uint64(p.TotalBytes), uint64(p.UsedBytes))
+			return
+		}
+	}
 	fillVirtualStatfs(out)
+}
+
+// fillCapacityStatfs 按真实总容量与已用容量填充 statfs（单位字节）。
+func fillCapacityStatfs(out *fuse.StatfsOut, total, used uint64) {
+	freeBytes := uint64(0)
+	if total > used {
+		freeBytes = total - used
+	}
+	out.Blocks = total / uint64(virtualBlockSize)
+	out.Bfree = freeBytes / uint64(virtualBlockSize)
+	out.Bavail = freeBytes / uint64(virtualBlockSize)
+	out.Files = virtualFileSlots
+	out.Ffree = virtualFileSlots
+	out.Bsize = virtualBlockSize
+	out.Frsize = virtualBlockSize
+	out.NameLen = 255
+}
+
+func (d *cloudDir) Statfs(_ context.Context, out *fuse.StatfsOut) syscall.Errno {
+	fillAccountStatfs(out, d.b.deps.Profiles, d.b.accountID())
 	return 0
 }
 
-func (*cloudFile) Statfs(_ context.Context, out *fuse.StatfsOut) syscall.Errno {
-	fillVirtualStatfs(out)
+func (f *cloudFile) Statfs(_ context.Context, out *fuse.StatfsOut) syscall.Errno {
+	fillAccountStatfs(out, f.b.deps.Profiles, f.b.accountID())
 	return 0
 }
 
-func (*stagingFile) Statfs(_ context.Context, out *fuse.StatfsOut) syscall.Errno {
-	fillVirtualStatfs(out)
+func (s *stagingFile) Statfs(_ context.Context, out *fuse.StatfsOut) syscall.Errno {
+	fillAccountStatfs(out, s.b.deps.Profiles, s.b.accountID())
 	return 0
 }

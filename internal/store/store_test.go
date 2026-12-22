@@ -2,12 +2,92 @@ package store_test
 
 import (
 	"context"
+	"database/sql"
+	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
 	"litepan/internal/domain"
 	"litepan/internal/store"
 )
+
+func TestStrmInitialScanMigrationPreservesExistingHistory(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "upgrade.db")
+	db, err := store.Open(ctx, store.Options{Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	// 恢复上一版表结构，在升级前创建任务和账单。
+	if _, err := raw.ExecContext(ctx, `ALTER TABLE strm_tasks DROP COLUMN initial_scan_done;
+		DELETE FROM schema_migrations WHERE version=26;`); err != nil {
+		t.Fatal(err)
+	}
+	repos := store.New(db)
+	accountID, err := repos.Accounts.Create(ctx, &domain.Account{Name: "升级账号", DriverType: "mock", Config: "{}"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldID, err := repos.StrmTasks.Create(ctx, &domain.StrmTask{Name: "旧任务", AccountID: accountID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID, err := repos.StrmRuns.Begin(ctx, oldID, domain.StrmRun{Source: domain.StrmRunManual, Mode: domain.StrmRunModeFull})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repos.StrmRuns.Append(ctx, runID, []domain.StrmRunEntry{
+		{Action: domain.StrmRunCreated, Kind: "strm", Path: "旧文件.strm"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repos.StrmRuns.Finish(ctx, oldID, domain.StrmRun{ID: runID, Status: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	oldTask, err := repos.StrmTasks.Get(ctx, oldID)
+	if err != nil || !oldTask.InitialScanDone {
+		t.Fatalf("旧任务升级后应继续记账：%+v，%v", oldTask, err)
+	}
+	page, err := repos.StrmRuns.Entries(ctx, oldID, runID, "", 0)
+	if err != nil || len(page.Items) != 1 || page.Items[0].Path != "旧文件.strm" {
+		t.Fatalf("升级丢失旧账单：%+v，%v", page, err)
+	}
+
+	newID, err := repos.StrmTasks.Create(ctx, &domain.StrmTask{Name: "新任务", AccountID: accountID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	newTask, err := repos.StrmTasks.Get(ctx, newID)
+	if err != nil || newTask.InitialScanDone {
+		t.Fatalf("新任务应等待首扫，重复启动不得改标记：%+v，%v", newTask, err)
+	}
+	if err := repos.StrmTasks.UpdateScan(ctx, newID, domain.StrmScanPatch{InitialScanDone: true, LastScanStatus: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repos.StrmTasks.UpdateScan(ctx, newID, domain.StrmScanPatch{LastScanStatus: "failed"}); err != nil {
+		t.Fatal(err)
+	}
+	newTask, err = repos.StrmTasks.Get(ctx, newID)
+	if err != nil || !newTask.InitialScanDone || newTask.LastScanStatus != "failed" {
+		t.Fatalf("后续失败不应清除首扫标记：%+v，%v", newTask, err)
+	}
+}
 
 func newTestStore(t *testing.T) *store.Store {
 	t.Helper()
@@ -170,17 +250,41 @@ func TestAuthStateUpsert(t *testing.T) {
 
 	in.Status = domain.AuthCooldown
 	in.ActiveAttempts = 3
+	in.DeniedAttempts = 2
 	in.LastError = "rate limited"
 	if err := s.AuthStates.Upsert(ctx, in); err != nil {
 		t.Fatalf("upsert update: %v", err)
 	}
 	got2, _ := s.AuthStates.Get(ctx, accID)
-	if got2.Status != domain.AuthCooldown || got2.ActiveAttempts != 3 || got2.LastError != "rate limited" {
+	if got2.Status != domain.AuthCooldown || got2.ActiveAttempts != 3 || got2.DeniedAttempts != 2 || got2.LastError != "rate limited" {
 		t.Fatalf("update not applied: %+v", got2)
 	}
 
 	if got2.NextRetryAt.IsZero() != true {
 		t.Fatalf("zero time should round-trip as zero, got %v", got2.NextRetryAt)
+	}
+}
+
+func TestStrmDirCacheRoundTripsAncestorIDs(t *testing.T) {
+	ctx := t.Context()
+	s := newTestStore(t)
+	accountID, err := s.Accounts.Create(ctx, &domain.Account{Name: "目录缓存", DriverType: "localfs", IsActive: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := domain.StrmDirCacheEntry{AccountID: accountID, DirID: "3", DirPath: "库/剧集"}
+	for _, chain := range [][]string{nil, {"0", "2", "3"}, nil} {
+		entry.AncestorIDs = chain
+		if err := s.StrmDirCache.UpsertBatch(ctx, []domain.StrmDirCacheEntry{entry}); err != nil {
+			t.Fatal(err)
+		}
+		cached, err := s.StrmDirCache.GetBatch(ctx, accountID, []string{"3"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := cached["3"]; got.DirPath != entry.DirPath || !slices.Equal(got.AncestorIDs, chain) {
+			t.Fatalf("缓存信息不符：%+v，期望祖先链=%v", got, chain)
+		}
 	}
 }
 

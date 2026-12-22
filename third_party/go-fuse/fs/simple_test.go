@@ -7,6 +7,7 @@ package fs
 import (
 	"context"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -103,11 +104,16 @@ func newTestCase(t *testing.T, opts *testOptions) *testCase {
 	if !opts.entryCache {
 		entryDT = nil
 	}
-	tc.rawFS = NewNodeFS(tc.loopback, &Options{
-		EntryTimeout: entryDT,
-		AttrTimeout:  attrDT,
-		Logger:       log.New(os.Stderr, "", 0),
-	})
+	fsOpts := &Options{
+		EntryTimeout:   entryDT,
+		AttrTimeout:    attrDT,
+		Logger:         log.New(os.Stderr, "", 0),
+		ExternalNodeID: true,
+	}
+	if opts.suppressDebug {
+		fsOpts.Logger = log.New(io.Discard, "", 0)
+	}
+	tc.rawFS = NewNodeFS(tc.loopback, fsOpts)
 
 	mOpts := &fuse.MountOptions{
 		DirectMount:       opts.directMount,
@@ -115,6 +121,8 @@ func newTestCase(t *testing.T, opts *testOptions) *testCase {
 		EnableLocks:       opts.enableLocks,
 		DisableSplice:     opts.disableSplice,
 		IDMappedMount:     opts.idMappedMount,
+		Logger:            fsOpts.Logger,
+		PanicHandler:      testutil.PanicHandler(t, fuse.EIO),
 	}
 	if !opts.suppressDebug {
 		mOpts.Debug = testutil.VerboseTest()
@@ -190,8 +198,12 @@ func TestFileFdLeak(t *testing.T) {
 	bridge := tc.rawFS.(*rawBridge)
 	tc = nil
 
+	bridge.ids.mu.Lock()
+	got := len(bridge.ids.files)
+	bridge.ids.mu.Unlock()
+
 	// posixtest.FdLeak also uses 15 as a limit.
-	if got, want := len(bridge.files), 15; got > want {
+	if want := 15; got > want {
 		t.Errorf("found %d used file handles, should be <= %d", got, want)
 	}
 }
@@ -242,6 +254,7 @@ func TestNotifyPrune(t *testing.T) {
 	root := &Inode{}
 	forgetter := &forgetNode{}
 	opts := &Options{
+		ExternalNodeID: true,
 		OnAdd: func(ctx context.Context) {
 			child := root.NewInode(ctx, forgetter, StableAttr{})
 			root.AddChild("file", child, true)
@@ -412,6 +425,7 @@ func TestPosix(t *testing.T) {
 	noisy := map[string]bool{
 		"ParallelFileOpen": true,
 		"ReadDir":          true,
+		"OpenSymlinkRace":  true,
 	}
 
 	for nm, fn := range posixtest.All {
@@ -737,9 +751,10 @@ func init() {
 	syscall.Umask(0)
 }
 
-func testMountDir(dir string) error {
+func testMountDir(t *testing.T, dir string) error {
 	opts := &Options{}
 	opts.Debug = testutil.VerboseTest()
+	opts.PanicHandler = testutil.PanicHandler(t, fuse.EIO)
 	server, err := Mount(dir, &Inode{}, opts)
 	if err != nil {
 		return err
@@ -768,7 +783,7 @@ func TestParallelMount(t *testing.T) {
 	for i := 0; i < P; i++ {
 		go func() {
 			for d := range todo {
-				result <- testMountDir(d)
+				result <- testMountDir(t, d)
 			}
 		}()
 	}

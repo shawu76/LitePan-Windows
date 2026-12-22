@@ -6,7 +6,7 @@
 
 无需 Docker、无需 WSL、无需虚拟机，单个 exe 即可运行。
 
-**当前版本：`v0.5.7-Beta`**（对齐上游 LitePan v0.5.7，Windows 原生移植版）
+**当前版本：`v1.0.0`**（同步上游 LitePan v1.0.0，Windows 原生移植版）
 
 </div>
 
@@ -18,7 +18,7 @@
 
 - **原作者**：[@Ponphil](https://github.com/Ponphil) · [B 站主页](https://space.bilibili.com/1501989416)
 - **原项目**：[Ponphil/LitePan](https://github.com/Ponphil/LitePan)（Go 语言编写，多网盘聚合挂载/管理工具，官方仅提供 Docker 部署）
-- **移植内容**：将 LitePan 编译为 Windows 原生可执行程序，并修复 Windows 平台下的路径与存储访问问题（跨盘浏览等）
+- **移植内容**：将 LitePan 编译为 Windows 原生可执行程序，修复 Windows 平台下的路径与存储访问问题（跨盘浏览、盘符挂载等），并持续同步上游版本（当前已同步至 v1.0.0）
 - **致谢**：感谢 [@Ponphil](https://github.com/Ponphil) 开发出如此优秀的多网盘聚合工具，本项目的一切功能与设计均源自上游
 
 > [!IMPORTANT]
@@ -34,7 +34,7 @@
 - **跨盘浏览**：修复原版 Linux 路径语义限制，支持枚举并浏览本地盘 / 可移动盘 / 光驱 / 网络映射盘 / 虚拟盘
 - **文件系统挂载（WinFsp）**：基于 WinFsp + cgofuse 实现盘符挂载，挂载盘在资源管理器「此电脑」正常显示
 - **完整 Web / 存储 / API 功能**：功能与上游一致，单 exe 内嵌前端与后端
-- **默认账号**：`admin/admin`，首次登录后请立即修改密码
+- **默认账号**：`admin/admin`，首次登录后需按提示修改默认密码（v1.0.0 起强制）
 
 > Windows 没有 FUSE 内核，本版通过 WinFsp + cgofuse 实现盘符挂载（使用前请先安装 [WinFsp](https://winfsp.dev/)）。
 
@@ -50,7 +50,7 @@
 .\litepan.exe --listen=127.0.0.1:5211 --data-dir=.\data
 ```
 
-打开 <http://127.0.0.1:5211>，默认账号 `admin/admin`。
+打开 <http://127.0.0.1:5211>，默认账号 `admin/admin`（首次登录需修改默认密码）。
 
 如需文件系统挂载（将网盘挂载为盘符），请先安装 [WinFsp](https://winfsp.dev/)（最新版即可），然后在「系统设置 → 挂载管理」中配置挂载点（如 `Z:`）。
 
@@ -58,7 +58,7 @@
 
 详细编译步骤见 [LitePan-Windows-README.md](./LitePan-Windows-README.md)，要点：
 
-1. 环境要求：Go 1.26.6+、Node 20+（构建前端）、Windows 10/11
+1. 环境要求：Go 1.27.4+、Node 20+（构建前端）、Windows 10/11
 2. 构建前端：`cd web && npm ci && npm run build`（前端产物写入 `internal/api/web`，由 `go:embed` 内嵌）
 3. 编译：`GOOS=windows GOARCH=amd64 go build ./cmd/litepan`（走 `build-nofuse` 路径，不带 fuse tag）
 

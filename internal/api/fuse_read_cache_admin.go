@@ -2,6 +2,8 @@ package api
 
 import (
 	"net/http"
+	"path/filepath"
+	"strings"
 
 	"litepan/internal/domain"
 	"litepan/internal/fusereadcache"
@@ -45,7 +47,7 @@ func (h *Handler) getFuseReadCache(w http.ResponseWriter, r *http.Request) {
 		UsedBytes:      st.UsedBytes,
 		LimitBytes:     st.LimitBytes,
 		BlockCount:     st.BlockCount,
-		RootPath:       st.RootPath,
+		RootPath:       svc.ReadCacheRoot(),
 	})
 }
 
@@ -60,7 +62,12 @@ func (h *Handler) updateFuseReadCache(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	patch := fusereadcache.ConfigPatch(in.Enabled, in.MaxGB, in.RetentionDays, in.EvictionPolicy)
+	rootPath := strings.TrimSpace(in.RootPath)
+	if rootPath != "" && !filepath.IsAbs(rootPath) {
+		writeErr(w, domain.Errorf(domain.CodeValidation, "缓存目录必须是绝对路径"))
+		return
+	}
+	patch := fusereadcache.ConfigPatch(in.Enabled, in.MaxGB, in.RetentionDays, in.EvictionPolicy, rootPath)
 	if err := svc.UpdateSettings(r.Context(), patch); err != nil {
 		writeErr(w, err)
 		return

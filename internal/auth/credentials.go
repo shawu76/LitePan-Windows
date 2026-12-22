@@ -25,13 +25,7 @@ var credentialKeys = []string{
 }
 
 // Fields 是从账号 config JSON 提取出的认证字段（落库到 account_auth_states）。
-type Fields struct {
-	AccessToken   string
-	RefreshToken  string
-	Cookie        string
-	TokenExpires  time.Time
-	CookieExpires time.Time
-}
+type Fields domain.AuthCredentials
 
 // SplitConfig 把 config JSON 拆成静态配置与认证字段。
 func SplitConfig(configJSON string) (static string, fields Fields, err error) {
@@ -52,30 +46,7 @@ func MergeConfig(static string, st *domain.AuthState) string {
 	if st == nil {
 		return normalizeConfigJSON(static)
 	}
-	m, err := parseConfigMap(static)
-	if err != nil {
-		return normalizeConfigJSON(static)
-	}
-	if st.AccessToken != "" {
-		m[KeyAccessToken] = st.AccessToken
-	}
-	if st.RefreshToken != "" {
-		m[KeyRefreshToken] = st.RefreshToken
-	}
-	if st.Cookie != "" {
-		m[KeyCookie] = st.Cookie
-	}
-	if !st.TokenExpires.IsZero() {
-		m[KeyTokenExpires] = st.TokenExpires.UTC().Format(time.RFC3339)
-	}
-	if !st.CookieExpires.IsZero() {
-		m[KeyCookieExpires] = st.CookieExpires.UTC().Format(time.RFC3339)
-	}
-	out, err := marshalConfigMap(m)
-	if err != nil {
-		return normalizeConfigJSON(static)
-	}
-	return out
+	return ComposeConfig(static, Fields(domain.CredentialsFromState(st)))
 }
 
 // CoalesceFields 合并提交的认证字段与已有 auth_states；提交中非空值优先。
@@ -93,13 +64,35 @@ func CoalesceFields(incoming Fields, existing *domain.AuthState) Fields {
 	if out.Cookie == "" {
 		out.Cookie = existing.Cookie
 	}
-	if out.TokenExpires.IsZero() {
+	tokenChanged := incoming.AccessToken != "" && incoming.AccessToken != existing.AccessToken
+	if tokenChanged && out.TokenExpires.Equal(existing.TokenExpires) {
+		out.TokenExpires = time.Time{}
+	}
+	if !tokenChanged && out.TokenExpires.IsZero() {
 		out.TokenExpires = existing.TokenExpires
 	}
 	if out.CookieExpires.IsZero() {
 		out.CookieExpires = existing.CookieExpires
 	}
 	return out
+}
+
+// WithRefreshedCredentials 保留连接验证过程中轮换的新凭据。
+func (f Fields) WithRefreshedCredentials(creds domain.AuthCredentials) Fields {
+	if creds.AccessToken != "" {
+		f.AccessToken = creds.AccessToken
+		f.TokenExpires = creds.TokenExpires
+	} else if !creds.TokenExpires.IsZero() {
+		f.TokenExpires = creds.TokenExpires
+	}
+	if creds.RefreshToken != "" {
+		f.RefreshToken = creds.RefreshToken
+	}
+	if creds.Cookie != "" {
+		f.Cookie = creds.Cookie
+		f.CookieExpires = creds.CookieExpires
+	}
+	return f
 }
 
 // ComposeConfig 把静态配置与认证字段拼成完整 config JSON，供连接测试与驱动初始化。
@@ -132,26 +125,7 @@ func ComposeConfig(static string, fields Fields) string {
 
 // ApplyUpdate 合并本次提交的认证字段与已有 auth_states；空字段保留原值。
 func ApplyUpdate(existing *domain.AuthState, fields Fields) *domain.AuthState {
-	out := &domain.AuthState{Status: domain.AuthActive}
-	if existing != nil {
-		*out = *existing
-	}
-	if fields.AccessToken != "" {
-		out.AccessToken = fields.AccessToken
-	}
-	if fields.RefreshToken != "" {
-		out.RefreshToken = fields.RefreshToken
-	}
-	if fields.Cookie != "" {
-		out.Cookie = fields.Cookie
-	}
-	if !fields.TokenExpires.IsZero() {
-		out.TokenExpires = fields.TokenExpires
-	}
-	if !fields.CookieExpires.IsZero() {
-		out.CookieExpires = fields.CookieExpires
-	}
-	return out
+	return domain.MergeAuthCredentials(existing, domain.AuthCredentials(fields))
 }
 
 // CredentialsChanged 比较已提交的非空认证字段，空值视为保留原状态。
@@ -232,7 +206,8 @@ func stringField(m map[string]any, key string) string {
 	case string:
 		return strings.TrimSpace(t)
 	default:
-		return strings.TrimSpace(strings.Trim(string(jsonMarshal(t)), `"`))
+		encoded, _ := json.Marshal(t)
+		return strings.TrimSpace(strings.Trim(string(encoded), `"`))
 	}
 }
 
@@ -247,9 +222,4 @@ func timeField(m map[string]any, key string) time.Time {
 		}
 	}
 	return time.Time{}
-}
-
-func jsonMarshal(v any) []byte {
-	b, _ := json.Marshal(v)
-	return b
 }

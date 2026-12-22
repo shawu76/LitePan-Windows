@@ -3,6 +3,7 @@ import { defineAsyncComponent, ref } from "vue";
 import AppButton from "@/components/base/AppButton.vue";
 import SectionTabBar from "@/components/admin/SectionTabBar.vue";
 import { useSectionTabRoute } from "@/composables/useSectionTabRoute";
+import { getAdminPageTabs } from "@/config/adminMenu";
 
 // 普传视图（默认）：先下载后上传的整目录搬家。
 const CrossDrivePlainTransfer = defineAsyncComponent(
@@ -17,15 +18,12 @@ const CrossDriveTransfer = defineAsyncComponent(
 const PLAIN_TAB = "plain";
 const RAPID_TAB = "rapid";
 
-const tabs = [
-  { key: PLAIN_TAB, label: "跨盘普传" },
-  { key: RAPID_TAB, label: "跨盘秒传" },
-];
+const tabs = getAdminPageTabs("cross-transfer");
 
 const { activeTab, setActiveTab } = useSectionTabRoute(PLAIN_TAB, [PLAIN_TAB, RAPID_TAB]);
 
 // 秒传子组件实例：用于调用其矩阵弹层
-const rapidViewRef = ref<{ openMatrix?: () => void } | null>(null);
+const rapidViewRef = ref<{ openMatrix: () => void; hasRoute: boolean; routeBusy: boolean } | null>(null);
 function openRapidMatrix() {
   rapidViewRef.value?.openMatrix?.();
 }
@@ -36,12 +34,13 @@ function openRapidMatrix() {
     <SectionTabBar :tabs="tabs" :model-value="activeTab" @update:model-value="setActiveTab">
       <template #actions>
         <AppButton
-          v-if="activeTab === RAPID_TAB"
+          v-if="activeTab === RAPID_TAB && rapidViewRef?.hasRoute"
           type="button"
           variant="primary"
+          :disabled="!rapidViewRef || rapidViewRef.routeBusy"
           @click="openRapidMatrix"
         >
-          线路选择
+          {{ rapidViewRef?.hasRoute ? "更换线路" : "线路选择" }}
         </AppButton>
       </template>
     </SectionTabBar>
@@ -59,9 +58,23 @@ function openRapidMatrix() {
 .cross-transfer-page {
   display: flex;
   flex-direction: column;
+  height: calc(100dvh - var(--admin-chrome-h, 44px) - 48px);
+  min-height: 560px;
 }
 
 .ctp-pane {
+  flex: 1;
   min-height: 0;
+}
+
+@media (max-width: 1080px) {
+  .cross-transfer-page {
+    height: auto;
+    min-height: 0;
+  }
+
+  .ctp-pane {
+    height: auto;
+  }
 }
 </style>

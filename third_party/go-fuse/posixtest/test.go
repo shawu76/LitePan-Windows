@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -33,6 +34,7 @@ var All = map[string]func(*testing.T, string){
 	"FcntlFlockSetLk":            FcntlFlockSetLk,
 	"FdLeak":                     FdLeak,
 	"FileBasic":                  FileBasic,
+	"FileLarge":                  FileLarge,
 	"FstatDeleted":               FstatDeleted,
 	"Link":                       Link,
 	"LinkUnlinkRename":           LinkUnlinkRename,
@@ -43,7 +45,7 @@ var All = map[string]func(*testing.T, string){
 	"OpenAt":                     OpenAt,
 	"OpenSymlinkRace":            OpenSymlinkRace,
 	"ParallelFileOpen":           ParallelFileOpen,
-	"ReadDir":                    ReadDir,
+	"ReadDirBasic":               ReadDirBasic,
 	"ReadDirConsistency":         ReadDirConsistency,
 	"RenameOpenDir":              RenameOpenDir,
 	"RenameOverwriteDestExist":   RenameOverwriteDestExist,
@@ -53,6 +55,7 @@ var All = map[string]func(*testing.T, string){
 	"TruncateFile":               TruncateFile,
 	"TruncateNoFile":             TruncateNoFile,
 	"XAttr":                      XAttr,
+	"XAttrLarge":                 XAttrLarge,
 }
 
 func SetattrSymlink(t *testing.T, mnt string) {
@@ -172,6 +175,54 @@ func FileBasic(t *testing.T, mnt string) {
 
 	if err := f.Close(); err != nil {
 		t.Errorf("Close: %v", err)
+	}
+}
+
+func largeContent() []byte {
+	content := make([]byte, 128<<10+123)
+	for i := range content {
+		content[i] = byte(i * 7 / 3)
+	}
+	return content
+}
+
+func FileLarge(t *testing.T, mnt string) {
+	content := largeContent()
+	fn := mnt + "/file"
+
+	f, err := os.Create(fn)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if n, err := f.Write(content); err != nil || n != len(content) {
+		t.Fatalf("Write: %d, %v", n, err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	f, err = os.Open(fn)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer f.Close()
+
+	// Short read at EOF.
+	buf := make([]byte, len(content)+1000)
+	n, err := io.ReadFull(f, buf)
+	if err != io.ErrUnexpectedEOF {
+		t.Fatalf("ReadFull: %d, %v", n, err)
+	}
+	if !bytes.Equal(buf[:n], content) {
+		t.Errorf("Read: got %d bytes, want %d", n, len(content))
+	}
+
+	off := 4096 + 7
+	buf = make([]byte, 64<<10+5)
+	if n, err := f.ReadAt(buf, int64(off)); err != nil {
+		t.Fatalf("ReadAt: %d, %v", n, err)
+	} else if !bytes.Equal(buf, content[off:off+len(buf)]) {
+		t.Errorf("ReadAt: data mismatch")
 	}
 }
 
@@ -541,7 +592,7 @@ func readAllDirEntries(fd int) ([]fuse.DirEntry, error) {
 
 // ReadDir creates 110 files one by one, checking that we get the expected
 // entries after each file creation.
-func ReadDir(t *testing.T, mnt string) {
+func ReadDirBasic(t *testing.T, mnt string) {
 	want := map[string]bool{}
 	// 40 bytes of filename, so 110 entries overflows a
 	// 4096 page.
@@ -840,6 +891,35 @@ func LseekEnxioCheck(t *testing.T, mnt string) {
 	}
 }
 
+func XAttrLarge(t *testing.T, mntDir string) {
+	attr := "user.large"
+	fn := mntDir + "/file"
+	if err := os.WriteFile(fn, []byte{}, 0666); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	value := largeContent()[:8<<10+123]
+	if err := unix.Setxattr(fn, attr, value, 0); err == unix.ENOTSUP || err == unix.ENOSPC || err == unix.E2BIG {
+		t.Skipf("Setxattr: %v; backing filesystem does not support large xattrs", err)
+	} else if err != nil {
+		t.Fatalf("Setxattr: %v", err)
+	}
+
+	sz, err := unix.Getxattr(fn, attr, nil)
+	if err != nil {
+		t.Fatalf("Getxattr(nil): %v", err)
+	} else if sz != len(value) {
+		t.Errorf("Getxattr(nil): got %d want %d", sz, len(value))
+	}
+
+	buf := make([]byte, sz)
+	if n, err := unix.Getxattr(fn, attr, buf); err != nil {
+		t.Fatalf("Getxattr: %v", err)
+	} else if !bytes.Equal(buf[:n], value) {
+		t.Errorf("Getxattr: got %d bytes, data mismatch", n)
+	}
+}
+
 // XAttr; they aren't posix but cross-platform enough to put into posixtest/
 func XAttr(t *testing.T, mntDir string) {
 	buf := make([]byte, 1024)
@@ -990,6 +1070,7 @@ func OpenSymlinkRace(t *testing.T, mnt string) {
 		EINVAL          int
 		ENOENT          int
 		ELOOP           int
+		EIO             int
 		empty           int
 		resolvedSymlink int
 	}
@@ -1029,6 +1110,13 @@ func OpenSymlinkRace(t *testing.T, mnt string) {
 			}
 			err = syscall.Fstat(fd, &st)
 			syscall.Close(fd)
+			if err == syscall.EIO {
+				// Inode reuse has invalidated the
+				// file descriptor. This can happen if
+				// using loopback FUSE over ext4.
+				stats.EIO++
+				continue
+			}
 			if err != nil {
 				t.Errorf("opener: Fstat: %v", err)
 				return

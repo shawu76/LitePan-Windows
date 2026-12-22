@@ -31,6 +31,11 @@ type queuedRun struct {
 	order     uint64
 }
 
+type pendingScan struct {
+	mode   string
+	source domain.StrmRunSource
+}
+
 // 已到期的任务保留排队顺序，完成后再次到期只能排到队尾。
 func (s *Service) enqueueRunLocked(task *domain.StrmTask) {
 	if s.running[task.ID] {
@@ -95,6 +100,17 @@ func (s *Service) runTaskAsync(task *domain.StrmTask) {
 	if !ok {
 		return
 	}
+	if !task.InitialScanDone {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		current, err := s.repo.Get(ctx, task.ID)
+		cancel()
+		if err != nil {
+			releaseFiles()
+			s.log.Warn("读取 STRM 首扫状态失败", "task_id", task.ID, "err", err)
+			return
+		}
+		task = current
+	}
 	taskConcurrency := s.settings.Int(settings.KeyStrmTaskConcurrency)
 	s.mu.Lock()
 	if !s.canStartTaskLocked(task, taskConcurrency) {
@@ -107,11 +123,13 @@ func (s *Service) runTaskAsync(task *domain.StrmTask) {
 	if task.AccountID > 0 {
 		s.runningAccounts[task.AccountID] = struct{}{}
 	}
-	parent := s.appCtx
-	runMode := s.pendingRun[task.ID]
-	if runMode == "" {
-		runMode = domain.StrmRunModeAuto
+	runCtx, cancel := taskRunContext(s.appCtx)
+	s.taskCancels[task.ID] = cancel
+	request, pending := s.pendingRun[task.ID]
+	if !pending {
+		request = pendingScan{mode: domain.StrmRunModeAuto, source: domain.StrmRunScheduled}
 	}
+	runMode := request.mode
 	s.mu.Unlock()
 	s.log.Info("strm 任务开始执行",
 		"task_id", task.ID,
@@ -128,15 +146,15 @@ func (s *Service) runTaskAsync(task *domain.StrmTask) {
 			s.clearTaskRunState(task.ID, task.AccountID)
 			s.mu.Unlock()
 		}()
-		runCtx, cancel := taskRunContext(parent)
 		defer cancel()
-		s.mu.Lock()
-		s.taskCancels[task.ID] = cancel
-		s.mu.Unlock()
-		ctx := runCtx
-		ctx = driver.WithExtraAPIDelay(ctx, task.ApiInterval)
+		ctx := driver.WithExtraAPIDelay(runCtx, task.ApiInterval)
 		reportProgress := s.beginLiveScan(task.ID)
 		defer s.endLiveScan(task.ID)
+		audit := s.beginScanAudit(task, request)
+		var recordChange scanChangeRecorder
+		if audit != nil {
+			recordChange = audit.record
+		}
 
 		_ = s.updateScanPersist(task.ID, domain.StrmScanPatch{
 			Status:       domain.StrmStatusRunning,
@@ -145,6 +163,7 @@ func (s *Service) runTaskAsync(task *domain.StrmTask) {
 		})
 		token, err := s.ensureToken(ctx)
 		if err != nil {
+			audit.finish(ScanResult{}, err)
 			s.log.Error("STRM 任务令牌准备失败",
 				"task_id", task.ID,
 				"task_name", task.Name,
@@ -166,21 +185,27 @@ func (s *Service) runTaskAsync(task *domain.StrmTask) {
 			return
 		}
 		result, err := ScanTask(ctx, task, ScanDeps{
-			Files:       s.files,
-			Branches:    s.branches,
-			DirCache:    s.dirCache,
-			Playback:    s.playback,
-			StrmDir:     s.strmDir,
-			BaseURL:     s.scanBaseURL(),
-			Token:       token,
-			SignEnabled: s.settings.Bool(settings.KeyStrmSignatureEnabled),
-			Secret:      s.secret,
-			Settings:    s.scanSettings(),
-			Log:         s.log,
-			OnProgress:  reportProgress,
+			Files:          s.files,
+			Branches:       s.branches,
+			DirCache:       s.dirCache,
+			Playback:       s.playback,
+			StrmDir:        s.strmDir,
+			BaseURL:        s.scanBaseURL(),
+			Token:          token,
+			isRetiredToken: s.settings.IsRetiredStrmToken,
+			SignEnabled:    s.settings.Bool(settings.KeyStrmSignatureEnabled),
+			Secret:         s.secret,
+			Settings:       s.scanSettings(),
+			Log:            s.log,
+			OnProgress:     reportProgress,
+			recordChange:   recordChange,
+			forceFullScope: !task.InitialScanDone && runMode == domain.StrmRunModeAuto,
 		}, runMode)
+		audit.finish(result, err)
 		patch := scanPatchAfterRun(err, result)
 		patch.LastScan = time.Now()
+		patch.InitialScanDone = !task.InitialScanDone && result.fullScope &&
+			patch.LastScanStatus == "ok" && ctx.Err() == nil
 		if err != nil && !errors.Is(err, context.Canceled) {
 			s.log.Error("STRM 任务执行失败",
 				"task_id", task.ID,

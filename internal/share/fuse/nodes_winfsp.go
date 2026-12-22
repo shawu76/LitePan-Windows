@@ -707,15 +707,30 @@ func (f *winFuseFS) Statfs(path string, st *cgofs.Statfs_t) int {
 	if st == nil {
 		return -cgofs.EIO
 	}
-	const virtualCapacityBytes uint64 = 1 << 50
 	const virtualBlockSize uint64 = 4096
 	const virtualFileSlots uint64 = 1 << 32
-	blocks := virtualCapacityBytes / virtualBlockSize
+	// 优先展示网盘账号真实容量；资料不可用（驱动不支持或未刷新）时回退虚拟容量，
+	// 保证文件管理器的写入前检查仍可用。
+	var total, free uint64
+	if f.deps.Profiles != nil {
+		if p, ok := f.deps.Profiles.Get(f.b.accountID()); ok && p.TotalBytes > 0 {
+			total = uint64(p.TotalBytes)
+			if total > uint64(p.UsedBytes) {
+				free = total - uint64(p.UsedBytes)
+			}
+		}
+	}
+	if total == 0 {
+		total = 1 << 50
+		free = 1 << 50
+	}
+	blocks := total / virtualBlockSize
+	freeBlocks := free / virtualBlockSize
 	st.Bsize = virtualBlockSize
 	st.Frsize = virtualBlockSize
 	st.Blocks = blocks
-	st.Bfree = blocks
-	st.Bavail = blocks
+	st.Bfree = freeBlocks
+	st.Bavail = freeBlocks
 	st.Files = virtualFileSlots
 	st.Ffree = virtualFileSlots
 	st.Favail = virtualFileSlots

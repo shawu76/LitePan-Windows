@@ -35,6 +35,7 @@ type Planner struct {
 	scanFailures      []map[string]any
 	diagnostics       map[string]any
 	scannedDirs       int
+	refreshedDirs     map[string]struct{}
 	scannedDirNames   map[string]string
 	scannedDirParents map[string]string
 	scannedFiles      int
@@ -60,6 +61,7 @@ type Planner struct {
 	tmdbInterval      time.Duration
 	tmdbAvailable     bool
 	seasonFolderTpl   string
+	tmdbLookupCache   map[tmdbLookupKey]taggedTMDBLookup
 	tvSeasonsCache    map[string][]map[string]any
 	recognition       recognition.Enhancer
 	classification    classification.Enhancer
@@ -110,6 +112,7 @@ func New(
 		actions:           make([]moplan.PlanAction, 0),
 		skippedItems:      make([]map[string]any, 0),
 		diagnostics:       map[string]any{"groups": []map[string]any{}},
+		refreshedDirs:     map[string]struct{}{},
 		scannedDirNames:   map[string]string{},
 		scannedDirParents: map[string]string{},
 		tvSeasonsCache:    map[string][]map[string]any{},
@@ -209,7 +212,9 @@ func (p *Planner) Build() (*moplan.Plan, error) {
 		return nil, err
 	}
 	if p.parentID == "" {
-		return p.finalize(), nil
+		// 空 ID 表示存储根目录（localfs 的根 ID 即空串），归一化为驱动通用根 ID "0"，
+		// 否则计划器会直接返回空计划、永不扫描，表现为「目录整理扫不到任何文件」。
+		p.parentID = "0"
 	}
 	if err := p.scanAndPlan(p.parentID); err != nil {
 		return nil, err
@@ -378,12 +383,21 @@ func (p *Planner) isCategoryDir(name string, items []domain.FileItem) bool {
 	return workDirs >= 2 && float64(workDirs)/float64(childDirs) >= 0.5
 }
 
-// listWithRetry 列出目录内容，失败时返回错误，不要吞掉退化成空列表。
-func (p *Planner) listWithRetry(dirID, label string) ([]domain.FileItem, error) {
+// listDir 每次规划首次读取目录时刷新缓存。
+func (p *Planner) listDir(dirID string) ([]domain.FileItem, error) {
+	_, refreshed := p.refreshedDirs[dirID]
+	items, err := p.files.List(p.ctx, p.accountID, dirID, !refreshed)
+	if err == nil && !refreshed {
+		p.refreshedDirs[dirID] = struct{}{}
+	}
+	return items, err
+}
+
+func (p *Planner) scanDir(dirID, label string) ([]domain.FileItem, error) {
 	if err := p.checkStop(); err != nil {
 		return nil, err
 	}
-	items, err := p.files.List(p.ctx, p.accountID, dirID, false)
+	items, err := p.listDir(dirID)
 	if err != nil {
 		if label == "" {
 			label = "目录"
@@ -411,10 +425,19 @@ func (p *Planner) recordScanFailure(dirID, label string, err error) {
 }
 
 func (p *Planner) scanAndPlan(rootID string) error {
-	items, err := p.listWithRetry(rootID, "根目录")
+	items, err := p.scanDir(rootID, "根目录")
 	if err != nil {
 		// 根目录读不到时直接报错，不产出空计划。
 		return domain.Errorf(domain.CodeDriverError, "扫描整理目录失败，请确认账号状态正常、目录仍然存在：%v", err)
+	}
+	if p.cfg.SourceParentID != "" {
+		name, err := p.selectedDirectoryName(rootID)
+		if err != nil {
+			return err
+		}
+		if p.isSelectedWork(name, items) {
+			return p.planDirectoryBatches([]rules.Ancestor{{ID: rootID, Name: name}}, items)
+		}
 	}
 	rootEntries := make([]batchEntry, 0)
 	for _, item := range items {
@@ -446,6 +469,53 @@ func (p *Planner) scanAndPlan(rootID string) error {
 	return nil
 }
 
+func (p *Planner) selectedDirectoryName(dirID string) (string, error) {
+	items, err := p.listDir(p.cfg.SourceParentID)
+	if err != nil {
+		return "", fmt.Errorf("读取整理目录的上级目录失败: %w", err)
+	}
+	for _, item := range items {
+		if item.IsDir && item.ID == dirID {
+			return item.Name, nil
+		}
+	}
+	return "", domain.Errorf(domain.CodeNotFound, "所选整理目录已移动或不存在，请重新选择")
+}
+
+func (p *Planner) isSelectedWork(name string, items []domain.FileItem) bool {
+	if (!rules.LooksLikeWorkDirName(name) && !rules.IsSingleSeasonShowDir(name)) || p.isCategoryDir(name, items) {
+		return false
+	}
+	dir := rules.NormalizeParsedMedia(rules.ParseDirName(name))
+	if dir.Year != nil || dir.Season != nil || rules.FindTMDBIDInName(name) != "" {
+		return true
+	}
+	episodes := map[int]struct{}{}
+	hasExplicitSeason, hasOtherMedia := false, false
+	for _, item := range items {
+		if item.IsDir && (rules.IsSeasonDirName(item.Name) || rules.IsEpisodeRangeDirName(item.Name)) {
+			return true
+		}
+		if !p.isMedia(item) {
+			continue
+		}
+		parsed := rules.NormalizeParsedMedia(rules.ParseFilenameStrict(item.Name))
+		if parsed.Title != "" && rules.IsTMDBTitleCompatible(dir.Title, parsed.Title, "") {
+			return true
+		}
+		if parsed.Title != "" || parsed.Episode == nil || *parsed.Episode <= 0 {
+			hasOtherMedia = true
+			continue
+		}
+		if rules.HasExplicitSeasonToken(item.Name) {
+			hasExplicitSeason = true
+		} else {
+			episodes[*parsed.Episode] = struct{}{}
+		}
+	}
+	return p.taskMediaType != "movie" && !hasOtherMedia && (hasExplicitSeason || hasConsecutiveEpisodes(episodes))
+}
+
 func (p *Planner) walkForBatches(dirID string, ancestors []rules.Ancestor) error {
 	if p.quotaReached {
 		return nil
@@ -454,14 +524,19 @@ func (p *Planner) walkForBatches(dirID string, ancestors []rules.Ancestor) error
 	if len(ancestors) > 0 {
 		dirName = ancestors[len(ancestors)-1].Name
 	}
-	items, err := p.listWithRetry(dirID, dirName)
+	items, err := p.scanDir(dirID, dirName)
 	if err != nil {
 		p.recordScanFailure(dirID, dirName, err)
 		return nil
 	}
+	return p.planDirectoryBatches(ancestors, items)
+}
+
+func (p *Planner) planDirectoryBatches(ancestors []rules.Ancestor, items []domain.FileItem) error {
 	if err := p.checkStop(); err != nil {
 		return err
 	}
+	dirName := ancestors[len(ancestors)-1].Name
 	p.recordDirMeta(ancestors)
 	if p.isCategoryDir(dirName, items) {
 		scatter := make([]batchEntry, 0)
@@ -521,7 +596,7 @@ func (p *Planner) collectDescendants(dirID string, ancestors []rules.Ancestor, o
 	if len(ancestors) > 0 {
 		dirName = ancestors[len(ancestors)-1].Name
 	}
-	items, err := p.listWithRetry(dirID, dirName)
+	items, err := p.scanDir(dirID, dirName)
 	if err != nil {
 		p.recordScanFailure(dirID, dirName, err)
 		return nil
@@ -551,7 +626,7 @@ func (p *Planner) recordDirMeta(ancestors []rules.Ancestor) {
 	p.scannedDirNames[cur.ID] = cur.Name
 	if len(ancestors) >= 2 {
 		p.scannedDirParents[cur.ID] = ancestors[len(ancestors)-2].ID
-	} else {
+	} else if cur.ID != p.parentID {
 		p.scannedDirParents[cur.ID] = p.parentID
 	}
 }

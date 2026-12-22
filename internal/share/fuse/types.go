@@ -16,7 +16,15 @@ type Deps struct {
 	Uploads   UploadManager
 	Accounts  domain.AccountRepository
 	ReadCache ReadCache
-	Log       *slog.Logger
+	// Profiles 提供网盘账号真实容量（由 accountprofile.Service 实现）。
+	// Statfs 优先使用其中 TotalBytes/UsedBytes 展示真实容量；为空或未命中时回退虚拟容量。
+	Profiles AccountProfileStore
+	Log      *slog.Logger
+}
+
+// AccountProfileStore 返回账号公开资料（含网盘容量），命中且 TotalBytes>0 时用于真实容量展示。
+type AccountProfileStore interface {
+	Get(accountID int64) (domain.AccountProfile, bool)
 }
 
 type ReadCache interface {

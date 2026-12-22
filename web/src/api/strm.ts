@@ -79,6 +79,7 @@ export interface StrmSettings {
   conflict_policy: string;
   task_concurrency: number;
   metadata_extensions: string;
+  metadata_subdirectories: string;
   metadata_max_size_mb: number;
   metadata_parent_enabled: boolean;
   metadata_sync_mode: "cloud_primary" | "local_primary" | "bidirectional";
@@ -120,6 +121,43 @@ export const CONFLICT_POLICIES = [
 ] as const;
 
 export type StrmRunMode = "auto" | "full" | "branch";
+
+export type StrmRunAction = "created" | "updated" | "removed" | "uploaded" | "failed" | "protected";
+
+export interface StrmRun {
+  id: number;
+  source: "scheduled" | "manual" | "automation";
+  mode: "full" | "branch";
+  scan_mode: string;
+  status: string;
+  started_at: string;
+  finished_at?: string;
+  reason?: string;
+  scanned: number;
+}
+
+export interface StrmRunEntry {
+  id: number;
+  action: StrmRunAction;
+  kind: "strm" | "metadata" | "directory";
+  path: string;
+  previous_path?: string;
+  reason?: string;
+}
+
+export interface StrmRunPage {
+  counts: Partial<Record<StrmRunAction, number>>;
+  items: StrmRunEntry[];
+  next_after?: number;
+}
+
+export function fetchStrmRuns(taskId: number) {
+  return http.get<StrmRun[]>(`/admin/strm/tasks/${taskId}/runs`);
+}
+
+export function fetchStrmRunEntries(taskId: number, runId: number, action: StrmRunAction | "", after: number) {
+  return http.get<StrmRunPage>(`/admin/strm/tasks/${taskId}/runs/${runId}/entries`, { action, after });
+}
 
 export function fetchStrmTasks() {
   return http.get<StrmTask[]>("/admin/strm/tasks");
@@ -275,6 +313,7 @@ export function saveStrmSettings(body: Partial<Record<keyof StrmSettings, string
     ["conflict_policy", (v) => String(v)],
     ["task_concurrency", (v) => String(v)],
     ["metadata_extensions", (v) => String(v)],
+    ["metadata_subdirectories", (v) => String(v)],
     ["metadata_max_size_mb", (v) => String(v)],
     ["metadata_parent_enabled", (v) => (v ? "true" : "false")],
     ["metadata_sync_mode", (v) => String(v)],

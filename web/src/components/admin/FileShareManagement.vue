@@ -10,6 +10,7 @@ import WebDAVSettings from "@/components/admin/WebDAVSettings.vue";
 import type FuseManagementComponent from "@/components/admin/FuseManagement.vue";
 const FuseManagement = defineAsyncComponent(() => import("@/components/admin/FuseManagement.vue"));
 import { useSectionTabRoute } from "@/composables/useSectionTabRoute";
+import { getAdminPageTabs } from "@/config/adminMenu";
 import { useSettingsPageDirty } from "@/composables/useSettingsPageDirty";
 import { toast } from "@/composables/useToast";
 
@@ -17,10 +18,7 @@ const WEBDAV_TAB = "webdav";
 const FUSE_TAB = "fuse";
 const VALID_TABS = [WEBDAV_TAB, FUSE_TAB] as const;
 
-const tabs = [
-  { key: WEBDAV_TAB, label: "WebDAV" },
-  { key: FUSE_TAB, label: "本地挂载" },
-];
+const tabs = getAdminPageTabs("share");
 
 const route = useRoute();
 const webdavSettingsRef = ref<InstanceType<typeof WebDAVSettings> | null>(null);
@@ -28,7 +26,6 @@ const fuseMgmtRef = ref<InstanceType<typeof FuseManagementComponent> | null>(nul
 const savingWebdav = ref(false);
 
 const webdavDirty = computed(() => Boolean(webdavSettingsRef.value?.getDirty?.()));
-// 本地挂载页的 ☰ 挂在页面 tab 栏里（面板隐藏后才出现），状态由面板组件持有。
 const fuseBandHidden = computed(() => Boolean(fuseMgmtRef.value?.bandHidden));
 const fuseDirty = computed(() => Boolean(fuseMgmtRef.value?.getDirty?.()));
 
@@ -104,7 +101,8 @@ async function saveWebdav() {
         </AppButton>
         <template v-else-if="activeTab === FUSE_TAB">
           <BandMenuButton
-            v-if="fuseBandHidden"
+            v-if="fuseMgmtRef"
+            :panel-hidden="fuseBandHidden"
             settings-label="打开挂载设置"
             @show-panel="fuseMgmtRef?.showPanel()"
             @open-settings="fuseMgmtRef?.openSettings()"

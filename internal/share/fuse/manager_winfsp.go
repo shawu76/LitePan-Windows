@@ -47,6 +47,15 @@ func (m *liveWinManager) Mount(_ context.Context, mount *domain.FuseMount) error
 	host := cgofs.NewFileSystemHost(fsys)
 	// WinFsp 挂载选项：允许其他进程（资源管理器等）访问。
 	opts := []string{"-o", "uid=-1", "-o", "gid=-1"}
+	// 自定义挂载盘显示名称（卷标）：优先使用显式卷标；未填写时兜底使用挂载名称，
+	// 保证「挂载名称改成什么，资源管理器就显示什么」。经 sanitizeVolLabel 清洗后通过 WinFsp 的 volname 选项设置。
+	label := sanitizeVolLabel(mount.VolumeLabel)
+	if label == "" {
+		label = sanitizeVolLabel(mount.Name)
+	}
+	if label != "" {
+		opts = append(opts, "-o", "volname="+label)
+	}
 	// cgofuse 的 host.Mount 在 WinFsp 后端会阻塞于 FUSE 主循环（直到 Unmount），
 	// 必须在 goroutine 中执行，并通过 Init 回调 / 返回结果确认挂载成败。
 	go func() {
@@ -101,4 +110,25 @@ func toWinfspMountPoint(mp string) string {
 		return `\\?\` + strings.ToUpper(mp[:1]) + ":"
 	}
 	return mp
+}
+
+// sanitizeVolLabel 清洗卷标：去除 Windows 卷标不允许的字符，并截断到 32 个字符。
+// 允许的非法字符集合与 WinFsp/NTFS 卷标限制一致：" * / : < > ? \ |
+func sanitizeVolLabel(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if strings.ContainsRune(`"*/:<>?\|`, r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	out := []rune(b.String())
+	if len(out) > 32 {
+		out = out[:32]
+	}
+	return string(out)
 }

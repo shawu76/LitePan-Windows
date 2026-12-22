@@ -22,6 +22,7 @@ const (
 	KeyFuseReadCacheMaxGB          = "fuse_read_cache_max_gb"
 	KeyFuseReadCacheRetentionDays  = "fuse_read_cache_retention_days"
 	KeyFuseReadCacheEvictionPolicy = "fuse_read_cache_eviction_policy"
+	KeyFuseReadCacheRoot           = "fuse_read_cache_root"
 	KeyAuthActiveRefresh           = "auth_active_refresh_enabled"
 	KeyAccountShowProfile          = "account_show_profile"
 	KeyAccountShowMembership       = "account_show_membership"
@@ -49,6 +50,7 @@ const (
 	KeyStrmConflictPolicy          = "strm_conflict_policy"
 	KeyStrmTaskConcurrency         = "strm_task_concurrency"
 	KeyStrmMetadataExtensions      = "strm_metadata_extensions"
+	KeyStrmMetadataSubdirectories  = "strm_metadata_subdirectories"
 	KeyStrmMetadataMaxSizeMB       = "strm_metadata_max_size_mb"
 	KeyStrmMetadataParentEnabled   = "strm_metadata_parent_enabled"
 	KeyStrmMetadataSyncMode        = "strm_metadata_sync_mode"
@@ -178,6 +180,7 @@ func defaultSpecs() []Spec {
 			{Value: "lru", Label: "最近最少使用（LRU）"},
 			{Value: "large_file", Label: "大文件优先"},
 		}),
+		stringSpec(KeyFuseReadCacheRoot, "performance", "FUSE 读缓存目录", "读缓存块写入的目录；留空使用默认 data/fuse_read_cache，修改后重启生效。", ""),
 		boolSpec(KeyAuthActiveRefresh, "system", "智能主动认证刷新", "后台按 token 有效期预刷新、Cookie 健康检查；关闭后仅保留被动刷新。", "true"),
 		boolSpec(KeyAccountShowProfile, "account_display", "显示账号信息", "在网盘账号卡片第二行显示昵称、手机号或邮箱；关闭后显示创建时间。", "true"),
 		boolSpec(KeyAccountShowMembership, "account_display", "显示会员标签", "在网盘账号名称后显示该网盘返回的 VIP 或 SVIP 标签。", "true"),
@@ -208,6 +211,7 @@ func defaultSpecs() []Spec {
 		stringSpec(KeyStrmConflictPolicy, "strm", "同名冲突策略", "同目录同名不同后缀时保留哪一个：size_desc / size_asc / name_asc。", "size_desc"),
 		intSpec(KeyStrmTaskConcurrency, "strm", "STRM 任务并发", "同时运行的 STRM 扫描任务上限。", "3", "", 1, 10),
 		stringSpec(KeyStrmMetadataExtensions, "strm", "元数据扩展名", "任务开启同步元数据时使用的扩展名，英文分号分隔。", "srt;ass;ssa;sub;sup;idx;vtt;nfo;jpg;jpeg;png;webp;bmp;gif"),
+		stringSpec(KeyStrmMetadataSubdirectories, "strm", "元数据子目录", "同步媒体所在目录的直接子目录，名称用分号分隔，不区分大小写；留空关闭，不支持路径。", "Subs;Subtitles"),
 		intSpec(KeyStrmMetadataMaxSizeMB, "strm", "元数据大小上限", "同步元数据时忽略超过该大小的文件。", "10", "MB", 1, 1024),
 		boolSpec(KeyStrmMetadataParentEnabled, "strm", "父目录元数据同步", "子目录有影片时，也同步父目录下的海报、nfo 等元数据。", "true"),
 		boolSpec(KeyStrmTool115TreeEnabled, "strm", "115 网盘 STRM 增强（目录树清单模式）", "开启后 115Open 账号的 STRM 任务改用全量清单 + 增量对账方式执行，减少逐目录递归请求；配了分支的任务维持原逻辑。", "false"),

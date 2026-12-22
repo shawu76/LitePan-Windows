@@ -3,8 +3,10 @@ import { createRequire } from "node:module";
 import { fileURLToPath, URL } from "node:url";
 import type { Plugin } from "vite";
 
-const RTF_SRC = fileURLToPath(new URL("../node_modules/rtf.js/src/", import.meta.url));
-const SHIM = fileURLToPath(new URL("./codepage-shim.ts", import.meta.url));
+// Windows 下 fileURLToPath 返回反斜杠路径，而 rolldown 传入的模块 id 统一用正斜杠，
+// 统一转成 POSIX 风格再做前缀匹配，否则插件 load 不生效、构建时报 rtf.js 缺导出。
+const RTF_SRC = fileURLToPath(new URL("../node_modules/rtf.js/src/", import.meta.url)).replace(/\\/g, "/");
+const SHIM = fileURLToPath(new URL("./codepage-shim.ts", import.meta.url)).replace(/\\/g, "/");
 const LEGACY_TABLE_MARKER = '"__RTF_LEGACY_CODEPAGES__"';
 
 function legacyCodepageTables(): string {
@@ -43,11 +45,12 @@ export function rtfjsSource(): Plugin {
       return null;
     },
     load(id) {
-      if (id === SHIM) {
-        return readFileSync(id, "utf8").replace(LEGACY_TABLE_MARKER, legacyCodepageTables());
+      const normalizedId = id.replace(/\\/g, "/");
+      if (normalizedId === SHIM) {
+        return readFileSync(normalizedId, "utf8").replace(LEGACY_TABLE_MARKER, legacyCodepageTables());
       }
-      if (!id.startsWith(RTF_SRC) || !id.endsWith(".ts")) return null;
-      const code = readFileSync(id, "utf8");
+      if (!normalizedId.startsWith(RTF_SRC) || !normalizedId.endsWith(".ts")) return null;
+      const code = readFileSync(normalizedId, "utf8");
       const patched = code.replace(
         /\b(import|export)\s*\{([^}]*)\}/g,
         (_match, keyword: string, body: string) =>

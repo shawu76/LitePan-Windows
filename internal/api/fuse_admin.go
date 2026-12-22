@@ -17,6 +17,7 @@ type fuseMountDTO struct {
 	RootItemID  string `json:"root_item_id"`
 	RootPath    string `json:"root_path"`
 	MountPoint  string `json:"mount_point"`
+	VolumeLabel string `json:"volume_label"`
 	ReadOnly    bool   `json:"read_only"`
 	AutoMount   bool   `json:"auto_mount"`
 	UID         uint32 `json:"uid"`
@@ -202,6 +203,7 @@ func toFuseMountDTO(m *domain.FuseMount, accountName string) fuseMountDTO {
 		RootItemID:  m.RootItemID,
 		RootPath:    m.RootPath,
 		MountPoint:  m.MountPoint,
+		VolumeLabel: m.VolumeLabel,
 		ReadOnly:    m.ReadOnly,
 		AutoMount:   m.AutoMount,
 		UID:         m.UID,
@@ -228,21 +230,45 @@ func fromFuseMountDTO(in fuseMountDTO) (*domain.FuseMount, error) {
 	if mp == "" && strings.TrimSpace(in.Name) != "" {
 		mp = fusemount.MountRoot + "/" + strings.TrimSpace(in.Name)
 	}
+	label, err := normalizeVolumeLabel(in.VolumeLabel)
+	if err != nil {
+		return nil, err
+	}
 	return &domain.FuseMount{
-		Name:       strings.TrimSpace(in.Name),
-		AccountID:  in.AccountID,
-		RootItemID: strings.TrimSpace(in.RootItemID),
-		RootPath:   strings.TrimSpace(in.RootPath),
-		MountPoint: mp,
-		ReadOnly:   in.ReadOnly,
-		AutoMount:  in.AutoMount,
-		UID:        in.UID,
-		GID:        in.GID,
-		DirMode:    dirMode,
-		FileMode:   fileMode,
-		Enabled:    in.Enabled,
-		SortOrder:  in.SortOrder,
+		Name:        strings.TrimSpace(in.Name),
+		AccountID:   in.AccountID,
+		RootItemID:  strings.TrimSpace(in.RootItemID),
+		RootPath:    strings.TrimSpace(in.RootPath),
+		MountPoint:  mp,
+		VolumeLabel: label,
+		ReadOnly:    in.ReadOnly,
+		AutoMount:   in.AutoMount,
+		UID:         in.UID,
+		GID:         in.GID,
+		DirMode:     dirMode,
+		FileMode:    fileMode,
+		Enabled:     in.Enabled,
+		SortOrder:   in.SortOrder,
 	}, nil
+}
+
+// normalizeVolumeLabel 校验并归一化挂载盘显示名称（Windows 卷标）：
+// 允许为空（使用 WinFsp 默认卷标），非空时长度不超过 32 字符且不含 Windows 卷标非法字符。
+func normalizeVolumeLabel(label string) (string, error) {
+	label = strings.TrimSpace(label)
+	if label == "" {
+		return "", nil
+	}
+	if len([]rune(label)) > 32 {
+		return "", domain.Errorf(domain.CodeValidation, "盘符名称不能超过 32 个字符")
+	}
+	for _, r := range label {
+		switch r {
+		case '"', '*', '/', ':', '<', '>', '?', '\\', '|':
+			return "", domain.Errorf(domain.CodeValidation, "盘符名称不能包含字符 %q", string(r))
+		}
+	}
+	return label, nil
 }
 
 func (h *Handler) accountNameMap(ctx context.Context) map[int64]string {

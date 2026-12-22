@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onDeactivated, onMounted, onUnmounted, ref, watch } from "vue";
+import { useRoute, useRouter } from "vue-router";
 import { getApiErrorMessage } from "@/api/client";
 import {
   searchMediaOrganizeTmdb,
@@ -8,6 +9,8 @@ import {
 import { fetchStrmTasks, type StrmTask } from "@/api/strm";
 import {
   fetchStrmScrapeItems,
+  fetchStrmScrapeFeatured,
+  fetchStrmScrapeWorkDetail,
   fetchStrmScrapeScope,
   fetchStrmScrapeProgress,
   refreshStrmScrapeIndex,
@@ -18,6 +21,8 @@ import {
   saveStrmScrapeScope,
   stopStrmScrape,
   type StrmScrapeItem,
+  type StrmScrapeFeaturedWork,
+  type StrmScrapeWorkDetail,
   type StrmScrapeItemListQuery,
   type StrmScrapeItemListResult,
   type StrmScrapeItemListSort,
@@ -26,10 +31,12 @@ import {
   type StrmScrapeProgress,
 } from "@/api/strmScrape";
 import AdminEmptyState from "@/components/admin/AdminEmptyState.vue";
+import AdminSettingsDrawer from "@/components/admin/AdminSettingsDrawer.vue";
 import StrmScrapeScopePicker from "@/components/admin/StrmScrapeScopePicker.vue";
+import StrmScrapeWorkDetailView from "@/components/admin/StrmScrapeWorkDetail.vue";
+import ScrapeNamingTips from "@/components/admin/ScrapeNamingTips.vue";
 import AppButton from "@/components/base/AppButton.vue";
 import AppDropdown from "@/components/base/AppDropdown.vue";
-import AppIconButton from "@/components/base/AppIconButton.vue";
 import AppInput from "@/components/base/AppInput.vue";
 import AppModal from "@/components/base/AppModal.vue";
 import AppSelect from "@/components/base/AppSelect.vue";
@@ -50,11 +57,14 @@ import {
 } from "@/utils/tmdbHit";
 import SvgIcon from "@/components/icons/SvgIcon.vue";
 
-const emit = defineEmits<{ "open-settings": [] }>();
+const props = defineProps<{ active: boolean }>();
+const emit = defineEmits<{ "open-settings": []; "detail-change": [open: boolean] }>();
+
+const route = useRoute();
+const router = useRouter();
 
 type FilterKey = "all" | StrmScrapeItemStatus;
 type TypeFilter = "all" | "movie" | "tv";
-type TVSubFilter = "all" | "ended" | "updating";
 type SortKey = StrmScrapeItemListSort;
 
 const SORT_STORAGE_KEY = "litepan:strm-scrape:sort";
@@ -98,9 +108,27 @@ const loadingMore = ref(false);
 const booted = ref(false);
 const filter = ref<FilterKey>("all");
 const typeFilter = ref<TypeFilter>("all");
-const tvSubFilter = ref<TVSubFilter>("all");
+const updatingOnly = ref(false);
 const sortKey = ref<SortKey>(loadSavedSortKey());
 const keyword = ref("");
+const featured = ref<StrmScrapeFeaturedWork[]>([]);
+const featuredLoading = ref(false);
+const featuredIndex = ref(0);
+const currentFeatured = computed(() => featured.value[featuredIndex.value]);
+let loadedFeaturedTaskId: number | null = null;
+let featuredRequest = 0;
+const detailItem = ref<StrmScrapeItem | null>(null);
+const detail = ref<StrmScrapeWorkDetail | null>(null);
+const detailOpen = ref(false);
+const detailPushedEntry = ref(false);
+const restoreFocusOnRouteClose = ref(false);
+let pendingWorkId = "";
+watch(detailOpen, (open) => emit("detail-change", open));
+const detailView = ref<InstanceType<typeof StrmScrapeWorkDetailView> | null>(null);
+const detailLoading = ref(false);
+const detailError = ref("");
+let detailRequest = 0;
+let opener: HTMLElement | null = null;
 const progress = ref<StrmScrapeProgress | null>(null);
 const loadMoreSentinelEl = ref<HTMLElement | null>(null);
 
@@ -125,7 +153,7 @@ const selectedTask = computed(() =>
   tasks.value.find((t) => Number(t.id) === Number(selectedTaskId.value)) || null,
 );
 const scopeLabel = computed(() =>
-  excludedScopeDirs.value.length ? `已排除 ${excludedScopeDirs.value.length} 个目录` : "全部目录",
+  excludedScopeDirs.value.length ? `目录 · 排除 ${excludedScopeDirs.value.length}` : "全部目录",
 );
 
 async function loadScope() {
@@ -148,7 +176,7 @@ async function saveScope(dirs: string[]) {
     const data = await saveStrmScrapeScope(taskId, dirs);
     excludedScopeDirs.value = data.excluded_dirs ?? [];
     scopeOpen.value = false;
-    await loadItems();
+    await loadItems({ reloadFeatured: true });
     toast.success("刮削范围已保存");
   } catch (e) {
     toast.error(getApiErrorMessage(e, "保存刮削范围失败"));
@@ -173,16 +201,22 @@ const matchTypeOptions = [
 
 const sortMenuOpen = ref(false);
 const namingTipOpen = ref(false);
+const mobileFilterOpen = ref(false);
+const mobileMoreOpen = ref(false);
+const mobileNamingTipOpen = ref(false);
 const searchOpen = ref(false);
 const searchInputEl = ref<HTMLInputElement | null>(null);
 const currentSortLabel = computed(
   () => sortOptions.find((o) => o.value === sortKey.value)?.label ?? "排序",
 );
+const mobileFilterActive = computed(
+  () => typeFilter.value !== "all" || filter.value !== "all" || updatingOnly.value,
+);
 const currentListQuery = computed<StrmScrapeItemListQuery>(() => ({
   keyword: keyword.value.trim(),
   status: filter.value === "all" ? "" : filter.value,
   media_type: typeFilter.value === "all" ? "" : typeFilter.value,
-  tv_state: typeFilter.value === "tv" && tvSubFilter.value !== "all" ? tvSubFilter.value : "",
+  tv_state: updatingOnly.value ? "updating" : "",
   sort: sortKey.value,
 }));
 const currentListQueryKey = computed(() =>
@@ -211,10 +245,220 @@ async function toggleSearch() {
   searchOpen.value = !searchOpen.value;
   if (searchOpen.value) {
     await nextTick();
-    window.setTimeout(() => searchInputEl.value?.focus(), 220);
+    searchInputEl.value?.focus();
   } else {
     keyword.value = "";
   }
+}
+
+const statusOptions = [
+  { value: "all", label: "全部状态" },
+  { value: "ok", label: "已刮削" },
+  { value: "doubt", label: "匹配存疑" },
+  { value: "miss", label: "待刮削" },
+] satisfies { value: FilterKey; label: string }[];
+
+const typeOptions = [
+  { value: "all", label: "全部类型" },
+  { value: "movie", label: "电影" },
+  { value: "tv", label: "剧集" },
+] as const;
+
+function applyType(value: TypeFilter) {
+  updatingOnly.value = false;
+  typeFilter.value = value;
+}
+
+function toggleUpdating() {
+  typeFilter.value = "tv";
+  updatingOnly.value = !updatingOnly.value;
+}
+
+function selectTask(value: string | number | boolean) {
+  const id = Number(value) || null;
+  selectedTaskId.value = id;
+  const query = { ...route.query };
+  if (id) query.scrape_task = String(id);
+  else delete query.scrape_task;
+  delete query.work;
+  void router.replace({ query });
+}
+
+function selectType(value: string | number | boolean) {
+  applyType(String(value) as TypeFilter);
+}
+
+function selectStatus(value: string | number | boolean) {
+  filter.value = String(value) as FilterKey;
+}
+
+async function loadFeatured(taskId: number, preferLatest = false) {
+  const seq = ++featuredRequest;
+  featuredLoading.value = true;
+  if (stats.value.ok === 0) {
+    featured.value = [];
+    featuredIndex.value = 0;
+    loadedFeaturedTaskId = taskId;
+    featuredLoading.value = false;
+    return;
+  }
+  try {
+    const result = await fetchStrmScrapeFeatured(taskId);
+    if (seq !== featuredRequest || selectedTaskId.value !== taskId) return;
+    const previousId = preferLatest ? null : currentFeatured.value?.item.id;
+    featured.value = result;
+    // 刮削完成/重建索引时回到最新一项，避免保留旧作品导致看不到“最近入库”变化。
+    featuredIndex.value = preferLatest
+      ? 0
+      : Math.max(0, result.findIndex(({ item }) => item.id === previousId));
+    loadedFeaturedTaskId = taskId;
+  } catch {
+    if (seq !== featuredRequest || selectedTaskId.value !== taskId) return;
+    featured.value = [];
+    featuredIndex.value = 0;
+  } finally {
+    if (seq === featuredRequest) featuredLoading.value = false;
+  }
+}
+
+function moveFeatured(step: number) {
+  const count = featured.value.length;
+  if (count > 1) featuredIndex.value = (featuredIndex.value + step + count) % count;
+}
+
+async function loadWorkDetail(season?: number) {
+  const taskId = selectedTaskId.value;
+  const itemId = detailItem.value?.id;
+  if (!detailOpen.value || !taskId || !itemId) return;
+  const seq = ++detailRequest;
+  detailLoading.value = true;
+  detailError.value = "";
+  try {
+    const result = await fetchStrmScrapeWorkDetail(taskId, itemId, season);
+    if (seq === detailRequest) detail.value = result;
+  } catch (err) {
+    if (seq === detailRequest) detailError.value = getApiErrorMessage(err, "读取作品资料失败");
+  } finally {
+    if (seq === detailRequest) detailLoading.value = false;
+  }
+}
+
+function showWorkLocal(item: StrmScrapeItem) {
+  detail.value = null;
+  detailItem.value = item;
+  detailOpen.value = true;
+  void loadWorkDetail();
+  void nextTick(() => detailView.value?.focusTitle());
+}
+
+function openWork(item: StrmScrapeItem, event: MouseEvent) {
+  opener = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+  showWorkLocal(item);
+  const taskId = selectedTaskId.value;
+  if (!taskId) return;
+  detailPushedEntry.value = true;
+  void router.push({
+    query: {
+      ...route.query,
+      scrape_task: String(taskId),
+      work: String(item.id),
+    },
+  });
+}
+
+function closeWorkLocal(restoreFocus = true) {
+  if (!detailOpen.value) return;
+  detailRequest += 1;
+  detailOpen.value = false;
+  closeRematch();
+  const focusTarget = opener;
+  opener = null;
+  if (restoreFocus && focusTarget) {
+    void nextTick(() => {
+      if (!detailOpen.value) focusTarget.focus({ preventScroll: true });
+    });
+  }
+}
+
+function queryWithoutWork() {
+  const query = { ...route.query };
+  delete query.work;
+  return query;
+}
+
+async function clearWorkQuery() {
+  if (!route.query.work) return;
+  await router.replace({ query: queryWithoutWork() });
+}
+
+async function requestCloseWork(restoreFocus = true) {
+  if (!detailOpen.value) return;
+  const workId = String(route.query.work ?? "");
+  if (workId && detailPushedEntry.value) {
+    restoreFocusOnRouteClose.value = restoreFocus;
+    detailPushedEntry.value = false;
+    await router.back();
+    return;
+  }
+  closeWorkLocal(restoreFocus);
+  await clearWorkQuery();
+}
+
+async function applyWorkFromRoute() {
+  const workId = String(route.query.work ?? "");
+  if (!workId) {
+    if (detailOpen.value) closeWorkLocal(restoreFocusOnRouteClose.value);
+    restoreFocusOnRouteClose.value = false;
+    detailPushedEntry.value = false;
+    pendingWorkId = "";
+    return;
+  }
+
+  const routeTaskId = Number(route.query.scrape_task ?? 0);
+  if (routeTaskId && selectedTaskId.value !== routeTaskId) {
+    if (tasks.value.some((task) => Number(task.id) === routeTaskId)) {
+      pendingWorkId = workId;
+      selectedTaskId.value = routeTaskId;
+    } else {
+      pendingWorkId = "";
+      await clearWorkQuery();
+    }
+    return;
+  }
+
+  const item = items.value.find((entry) => String(entry.id) === workId);
+  if (!item) {
+    if (loading.value) {
+      pendingWorkId = workId;
+      return;
+    }
+    if (selectedTaskId.value && !items.value.length) {
+      pendingWorkId = workId;
+      const loaded = await loadItems();
+      if (!loaded) return;
+      pendingWorkId = "";
+      await applyWorkFromRoute();
+      return;
+    }
+    pendingWorkId = "";
+    toast.error("作品不在当前海报墙中，已返回");
+    await clearWorkQuery();
+    return;
+  }
+
+  pendingWorkId = "";
+  if (detailOpen.value && detailItem.value?.id === item.id) return;
+  showWorkLocal(item);
+}
+
+function clearClosedWork() {
+  if (detailOpen.value) return;
+  detailItem.value = null;
+  detail.value = null;
+}
+
+function hideBrokenImage(event: Event) {
+  (event.target as HTMLImageElement).hidden = true;
 }
 
 const totalCount = computed(() => stats.value.total);
@@ -235,16 +479,6 @@ const {
 
 function setWallRootEl(el: unknown) {
   wallRootEl.value = el instanceof HTMLElement ? el : null;
-}
-
-function setTypeFilter(next: TypeFilter) {
-  typeFilter.value = next;
-  tvSubFilter.value = "all";
-}
-
-function setTVSubFilter(next: TVSubFilter) {
-  typeFilter.value = "tv";
-  tvSubFilter.value = tvSubFilter.value === next ? "all" : next;
 }
 
 function clearItemList() {
@@ -276,6 +510,11 @@ function applyListResult(data: StrmScrapeItemListResult, append: boolean) {
 }
 
 function replaceItem(updated: StrmScrapeItem) {
+  if (detailItem.value?.id === updated.id) {
+    detailItem.value = updated;
+    void loadWorkDetail(detail.value?.season);
+  }
+  featured.value = featured.value.map((work) => work.item.id === updated.id ? { ...work, item: updated } : work);
   const idx = items.value.findIndex((item) => item.id === updated.id);
   if (idx < 0) return false;
   const next = items.value.slice();
@@ -317,6 +556,7 @@ async function loadItems(opts?: {
   silent?: boolean;
   preserveLoaded?: boolean;
   refreshIndex?: boolean;
+  reloadFeatured?: boolean;
 }) {
   const taskId = selectedTaskId.value;
   if (!taskId) {
@@ -342,12 +582,18 @@ async function loadItems(opts?: {
     const data = await requestItems(taskId, buildListQuery(offset, limit), Boolean(opts?.refreshIndex));
     if (seq !== loadItemsSeq || selectedTaskId.value !== taskId) return false;
     applyListResult(data, append);
+    if (!append && (loadedFeaturedTaskId !== taskId || opts?.refreshIndex || opts?.reloadFeatured)) {
+      void loadFeatured(taskId, Boolean(opts?.refreshIndex || opts?.reloadFeatured));
+    }
     await nextTick();
     if (!append) {
       resetWallScroll();
     }
     measureWall();
     setupLoadMoreObserver();
+    if (!append && (pendingWorkId || route.query.work)) {
+      void applyWorkFromRoute();
+    }
     return true;
   } catch (e) {
     if (seq !== loadItemsSeq || selectedTaskId.value !== taskId) return false;
@@ -380,7 +626,10 @@ const progressPolling = useConditionalPolling({
 async function loadTasks() {
   const list = await fetchStrmTasks();
   tasks.value = Array.isArray(list) ? list : [];
-  if (!selectedTaskId.value && tasks.value.length) {
+  const routeTaskId = Number(route.query.scrape_task ?? 0);
+  if (routeTaskId && tasks.value.some((task) => Number(task.id) === routeTaskId)) {
+    selectedTaskId.value = routeTaskId;
+  } else if (!selectedTaskId.value && tasks.value.length) {
     selectedTaskId.value = Number(tasks.value[0].id);
   } else if (selectedTaskId.value && !tasks.value.some((t) => Number(t.id) === Number(selectedTaskId.value))) {
     selectedTaskId.value = tasks.value.length ? Number(tasks.value[0].id) : null;
@@ -406,7 +655,8 @@ async function syncProgress() {
     }
     if (wasRunning && !p.running) {
       progressPolling.sync();
-      await loadItems({ silent: true, preserveLoaded: true });
+      if (sameTask && p.updated_item) replaceItem(p.updated_item);
+      await loadItems({ silent: true, preserveLoaded: true, reloadFeatured: true });
       if (p.error) toast.error(p.error);
       else if (p.failed > 0) toast.warning(`刮削完成，失败 ${p.failed} 项，请在通知中查看详情`);
       else if (p.message) toast.success(p.message);
@@ -496,6 +746,32 @@ function canRescrape(item: StrmScrapeItem) {
       item.status === "ok" &&
       (item.manual_done || (item.has_nfo && item.has_poster && String(item.tmdb_id || "").trim())),
   );
+}
+
+const detailAction = computed(() => {
+  const item = detailItem.value;
+  if (!item) return;
+  if (canConfirmDoubt(item)) return { type: "confirm", label: "确认当前匹配" } as const;
+  if (canMarkEnded(item)) {
+    return { type: "complete", label: markActionLabel(item) === "完成" ? "标记完成" : "设为完结" } as const;
+  }
+  if (canRescrape(item)) return { type: "rescrape", label: "重新刮削" } as const;
+});
+
+function runDetailAction() {
+  const item = detailItem.value;
+  if (!item || running.value || markingNormalId.value || rescrapingId.value) return;
+  switch (detailAction.value?.type) {
+    case "confirm": void confirmDoubt(item); break;
+    case "complete": void markEnded(item); break;
+    case "rescrape": void rescrapeItem(item); break;
+  }
+}
+
+function statusLabel(item: StrmScrapeItem) {
+  if (item.manual_done) return "已完成";
+  if (item.status === "doubt") return "匹配存疑";
+  return item.status === "ok" ? "已刮削" : "待刮削";
 }
 
 function isItemBusy(item: StrmScrapeItem) {
@@ -733,11 +1009,17 @@ async function rescrapeItem(item: StrmScrapeItem) {
 }
 
 watch(selectedTaskId, () => {
+  featuredRequest += 1;
+  loadedFeaturedTaskId = null;
+  featured.value = [];
+  featuredIndex.value = 0;
+  closeWorkLocal(false);
+  if (!route.query.work) pendingWorkId = "";
   void loadScope();
   if (!booted.value) return;
   filter.value = "all";
   typeFilter.value = "all";
-  tvSubFilter.value = "all";
+  updatingOnly.value = false;
   keyword.value = "";
 });
 
@@ -754,6 +1036,25 @@ watch([loadMoreSentinelEl, hasMore], () => {
   void nextTick(() => setupLoadMoreObserver());
 });
 
+watch(() => props.active, (active) => {
+  if (!active) {
+    closeWorkLocal(false);
+    void clearWorkQuery();
+  }
+});
+
+onDeactivated(() => {
+  closeWorkLocal(false);
+  void clearWorkQuery();
+});
+
+watch(
+  () => [String(route.query.scrape_task ?? ""), String(route.query.work ?? "")] as const,
+  () => {
+    void applyWorkFromRoute();
+  },
+);
+
 onMounted(async () => {
   window.addEventListener("keydown", onPosterPreviewKeydown, true);
   loading.value = true;
@@ -765,6 +1066,7 @@ onMounted(async () => {
     } else {
       clearItemList();
     }
+    await applyWorkFromRoute();
     booted.value = true;
     progressPolling.sync();
   } finally {
@@ -773,7 +1075,10 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  emit("detail-change", false);
   disconnectLoadMoreObserver();
+  detailRequest += 1;
+  featuredRequest += 1;
   window.removeEventListener("keydown", onPosterPreviewKeydown, true);
   progressPolling.stop?.();
 });
@@ -790,39 +1095,128 @@ defineExpose({
 
 <template>
   <div class="scrape-panel">
-    <div class="scrape-panel__head">
-      <div class="scrape-panel__head-left">
-        <h2>海报墙</h2>
-        <div v-if="taskOptions.length" class="scrape-panel__task-select">
-          <AppSelect
-            :model-value="selectedTaskId != null ? String(selectedTaskId) : ''"
-            :options="taskOptions"
-            @update:model-value="(v) => (selectedTaskId = Number(v) || null)"
-          />
-        </div>
-        <AppButton
-          v-if="selectedTaskId"
-          variant="secondary"
-          size="md"
-          class="scrape-panel__scope-button"
-          :disabled="running || scopeLoading"
-          @click="scopeOpen = true"
-        >
-          {{ scopeLabel }}
-        </AppButton>
-      </div>
-      <div class="scrape-panel__head-actions">
-        <div class="scrape-search-expand" :class="{ 'scrape-search-expand--open': searchOpen }">
-          <input
-            ref="searchInputEl"
-            v-model="keyword"
-            class="scrape-search-expand__input"
-            type="search"
-            placeholder="搜索片名"
-            :tabindex="searchOpen ? 0 : -1"
-            @keydown.escape.prevent="toggleSearch"
-          />
-          <span class="scrape-tip">
+    <div class="scrape-catalog" :inert="detailOpen">
+      <section
+        class="scrape-feature"
+        :class="{ 'scrape-feature--populated': currentFeatured, 'scrape-feature--reserved': !currentFeatured && Boolean(selectedTaskId) && (loading || featuredLoading) }"
+        aria-labelledby="scrape-wall-title"
+      >
+        <img
+          v-if="currentFeatured?.backdrop_url"
+          :key="currentFeatured.backdrop_url"
+          class="scrape-feature__art"
+          :src="currentFeatured.backdrop_url"
+          alt=""
+          @error="hideBrokenImage"
+        />
+        <div class="scrape-panel__head">
+          <div class="scrape-panel__head-left">
+            <h2 id="scrape-wall-title">海报墙</h2>
+            <div v-if="taskOptions.length" class="scrape-head-select scrape-head-select--task">
+              <AppSelect
+                :model-value="selectedTaskId != null ? String(selectedTaskId) : ''"
+                :options="taskOptions"
+                aria-label="STRM 任务"
+                @update:model-value="selectTask"
+              />
+            </div>
+            <button
+              v-if="selectedTaskId"
+              type="button"
+              class="scrape-scope-button"
+              aria-label="刮削范围"
+              :disabled="running || scopeLoading"
+              @click="scopeOpen = true"
+            >
+              {{ scopeLabel }}
+            </button>
+          </div>
+          <div class="scrape-types" role="group" aria-label="作品类型">
+            <button
+              v-for="option in typeOptions"
+              :key="option.value"
+              type="button"
+              class="scrape-filter"
+              :aria-pressed="typeFilter === option.value"
+              @click="applyType(option.value)"
+            >{{ option.value === "all" ? "全部" : option.label }}</button>
+          </div>
+          <div class="scrape-head-select scrape-head-select--type">
+            <AppSelect
+              :model-value="typeFilter"
+              :options="typeOptions"
+              aria-label="作品类型"
+              @update:model-value="selectType"
+            />
+          </div>
+          <button
+            type="button"
+            class="scrape-filter scrape-filter--live"
+            :aria-pressed="updatingOnly"
+            @click="toggleUpdating"
+          >追更中</button>
+          <div class="scrape-head-select scrape-head-select--status">
+            <AppSelect
+              :model-value="filter"
+              :options="statusOptions"
+              aria-label="刮削状态"
+              @update:model-value="selectStatus"
+            />
+          </div>
+          <div class="scrape-panel__head-actions">
+            <span v-if="totalMatched > 0" class="scrape-toolbar__count" :title="`已加载 ${loadedCount} / ${totalMatched} 项`">{{ totalMatched }} 部</span>
+            <AppDropdown v-model:open="mobileFilterOpen" trigger="click" align="right" :min-width="250">
+              <template #trigger="{ open, toggle }">
+                <button
+                  type="button"
+                  class="scrape-icon-btn scrape-mobile-filter"
+                  :class="{ 'scrape-icon-btn--active': mobileFilterActive }"
+                  :aria-expanded="open"
+                  aria-label="筛选刮削内容"
+                  title="筛选"
+                  @click.stop="toggle"
+                >
+                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" width="16" height="16" aria-hidden="true">
+                    <path d="M3 4h10M5 8h6M7 12h2" stroke-linecap="round" />
+                  </svg>
+                  <span v-if="mobileFilterActive" class="scrape-mobile-dot" aria-hidden="true" />
+                </button>
+              </template>
+              <template #panel="{ close }">
+                <div class="scrape-mobile-menu">
+                  <div class="scrape-mobile-menu__title">筛选</div>
+                  <div class="scrape-mobile-menu__section">类型</div>
+                  <div class="scrape-mobile-menu__grid">
+                    <button
+                      v-for="option in typeOptions"
+                      :key="option.value"
+                      type="button"
+                      class="scrape-mobile-menu__choice"
+                      :class="{ 'is-active': typeFilter === option.value && !updatingOnly }"
+                      @click="applyType(option.value); close()"
+                    >{{ option.label }}</button>
+                  </div>
+                  <div class="scrape-mobile-menu__section">状态</div>
+                  <div class="scrape-mobile-menu__grid">
+                    <button
+                      v-for="option in statusOptions"
+                      :key="option.value"
+                      type="button"
+                      class="scrape-mobile-menu__choice"
+                      :class="{ 'is-active': filter === option.value }"
+                      @click="filter = option.value; close()"
+                    >{{ option.label }}</button>
+                  </div>
+                  <button
+                    type="button"
+                    class="scrape-mobile-menu__choice scrape-mobile-menu__choice--wide"
+                    :class="{ 'is-active': updatingOnly }"
+                    :aria-pressed="updatingOnly"
+                    @click="toggleUpdating(); close()"
+                  >追更中</button>
+                </div>
+              </template>
+            </AppDropdown>
             <button
               type="button"
               class="scrape-icon-btn"
@@ -830,75 +1224,240 @@ defineExpose({
               :aria-label="searchOpen ? '收起搜索' : '搜索片名'"
               :aria-expanded="searchOpen"
               @click="toggleSearch"
-            >
-              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-                <circle cx="7" cy="7" r="4.5" />
-                <path d="m10.5 10.5 3 3" />
-              </svg>
+            ><SvgIcon name="magnifying-glass" :size="16" /></button>
+            <AppDropdown v-model:open="sortMenuOpen" trigger="click" align="right" class="scrape-desktop-only">
+              <template #trigger="{ open, toggle }">
+                <button type="button" class="scrape-icon-btn" :aria-expanded="open" aria-label="排序" :title="currentSortLabel" @click.stop="toggle">
+                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" width="16" height="16" aria-hidden="true">
+                    <path d="M2 4h10M2 8h8M2 12h6m4-2 2 2 2-2" />
+                  </svg>
+                </button>
+              </template>
+              <template #panel>
+                <div class="scrape-sort-menu">
+                  <button v-for="opt in sortOptions" :key="opt.value" type="button" class="scrape-sort-menu__item"
+                    :class="{ 'scrape-sort-menu__item--active': sortKey === opt.value }" @click="applySort(opt.value)"
+                  >{{ opt.label }}</button>
+                </div>
+              </template>
+            </AppDropdown>
+            <button type="button" class="scrape-icon-btn scrape-desktop-only" aria-label="刷新索引" title="重建刮削索引" :disabled="refreshing" @click="refreshAll">
+              <SvgIcon name="hand-sync-alt" :size="16" />
             </button>
-            <span class="scrape-tip__bubble">{{ searchOpen ? "收起搜索" : "搜索片名" }}</span>
-          </span>
+            <button type="button" class="scrape-icon-btn scrape-desktop-only" aria-label="STRM 刮削设置" title="STRM 刮削设置" @click="emit('open-settings')">
+              <SvgIcon name="hand-settings" :size="16" />
+            </button>
+            <AppDropdown v-model:open="namingTipOpen" trigger="click" align="right" :min-width="340" class="scrape-desktop-only">
+              <template #trigger="{ open, toggle }">
+                <button
+                  type="button"
+                  class="scrape-icon-btn scrape-naming-tip"
+                  aria-label="命名提示"
+                  :class="{ 'scrape-naming-tip--open': open }"
+                  :aria-expanded="open"
+                  @click.stop="toggle"
+                >
+                  <span class="scrape-naming-tip__mark" aria-hidden="true">i</span>
+                </button>
+              </template>
+              <template #panel>
+                <ScrapeNamingTips />
+              </template>
+            </AppDropdown>
+            <AppDropdown v-model:open="mobileMoreOpen" trigger="click" align="right" :min-width="210">
+              <template #trigger="{ open, toggle }">
+                <button
+                  type="button"
+                  class="scrape-icon-btn scrape-mobile-more"
+                  :aria-expanded="open"
+                  aria-label="更多操作"
+                  title="更多"
+                  @click.stop="toggle"
+                ><span aria-hidden="true">···</span></button>
+              </template>
+              <template #panel="{ close }">
+                <div class="scrape-mobile-menu">
+                  <div class="scrape-mobile-menu__title">更多</div>
+                  <div class="scrape-mobile-menu__section">排序</div>
+                  <div class="scrape-mobile-menu__grid scrape-mobile-menu__grid--one">
+                    <button
+                      v-for="opt in sortOptions"
+                      :key="opt.value"
+                      type="button"
+                      class="scrape-mobile-menu__choice"
+                      :class="{ 'is-active': sortKey === opt.value }"
+                      @click="applySort(opt.value); close()"
+                    >{{ opt.label }}</button>
+                  </div>
+                  <div class="scrape-mobile-menu__tools">
+                    <button
+                      type="button"
+                      class="scrape-mobile-menu__tool"
+                      title="刷新索引"
+                      aria-label="刷新索引"
+                      :disabled="refreshing"
+                      @click="refreshAll(); close()"
+                    >
+                      <SvgIcon name="hand-sync-alt" :size="16" />
+                    </button>
+                    <button
+                      type="button"
+                      class="scrape-mobile-menu__tool"
+                      title="STRM 刮削设置"
+                      aria-label="STRM 刮削设置"
+                      @click="emit('open-settings'); close()"
+                    >
+                      <SvgIcon name="hand-settings" :size="16" />
+                    </button>
+                    <button
+                      type="button"
+                      class="scrape-mobile-menu__tool"
+                      title="命名提示"
+                      aria-label="命名提示"
+                      @click="close(); mobileNamingTipOpen = true"
+                    >
+                      <SvgIcon name="circle-info" :size="16" />
+                    </button>
+                  </div>
+                </div>
+              </template>
+            </AppDropdown>
+          </div>
         </div>
-        <AppDropdown v-model:open="sortMenuOpen" trigger="click" align="right">
-          <template #trigger="{ open, toggle }">
-            <span class="scrape-tip">
+        <div v-if="searchOpen" class="scrape-feature__search">
+          <input ref="searchInputEl" v-model="keyword" type="search" placeholder="搜索片名" aria-label="搜索片名"
+            @keydown.escape.stop.prevent="toggleSearch"
+          />
+        </div>
+        <div v-if="currentFeatured" class="scrape-feature__focus">
+          <div class="scrape-feature__work">
+            <span class="scrape-feature__caption">最近入库</span>
+            <h3>
+              <span :class="{ 'scrape-title-fallback': currentFeatured.logo_url }">{{ currentFeatured.item.title }}</span>
+              <img v-if="currentFeatured.logo_url" :key="currentFeatured.logo_url" :src="currentFeatured.logo_url" alt=""
+                @error="hideBrokenImage"
+              />
+            </h3>
+            <AppButton class="scrape-feature__cta" variant="secondary" size="sm" @click="openWork(currentFeatured.item, $event)">查看详情</AppButton>
+          </div>
+          <div v-if="featured.length > 1" class="scrape-feature__switch">
+            <button type="button" class="scrape-icon-btn" aria-label="上一部" @click="moveFeatured(-1)">‹</button>
+            <span aria-live="polite">{{ featuredIndex + 1 }} / {{ featured.length }}</span>
+            <button type="button" class="scrape-icon-btn" aria-label="下一部" @click="moveFeatured(1)">›</button>
+          </div>
+        </div>
+      </section>
+
+      <div v-if="running && progress" class="scrape-progress">
+        <span class="scrape-progress__msg">{{ progress.message || "刮削进行中…" }}</span>
+        <span class="scrape-progress__nums">{{ progress.done }}/{{ progress.total }}</span>
+      </div>
+
+      <AdminEmptyState
+        v-if="!loading && !tasks.length"
+        icon="hand-play"
+        title="还没有 STRM 任务"
+        description="请先在「STRM 任务」里创建任务，再回来刮削其输出目录。"
+      />
+
+      <template v-else-if="!loading">
+        <AdminEmptyState
+          v-if="!items.length"
+          icon="image"
+          :title="totalCount === 0 && !hasActiveFilters ? '这个库还没有刮削结果' : '没有符合筛选的条目'"
+          :description="
+            totalCount === 0 && !hasActiveFilters
+              ? '点击右上角「开始刮削」，系统会扫描该 STRM 输出目录并写入 nfo / 海报。'
+              : '试试切换筛选或清空搜索。'
+          "
+        >
+          <AppButton
+            v-if="totalCount === 0 && !hasActiveFilters && !running"
+            type="button"
+            variant="primary"
+            @click="startScrape"
+          >
+            开始刮削
+          </AppButton>
+        </AdminEmptyState>
+
+        <div v-else :ref="setWallRootEl" class="scrape-wall-root">
+          <div class="scrape-wall-phantom" :style="{ height: `${wallTotalHeight}px` }">
+            <div
+              class="scrape-wall"
+              :style="{ ...wallGridStyle, transform: `translateY(${wallOffsetY}px)` }"
+            >
               <button
+                v-for="item in wallVisibleItems"
+                :key="item.id"
                 type="button"
-                class="scrape-icon-btn"
-                :aria-expanded="open"
-                aria-label="排序"
-                @click.stop="toggle"
+                class="scrape-card"
+                :aria-label="`查看《${item.title}》详情`"
+                :aria-description="statusMarkTitle(item)"
+                @click="openWork(item, $event)"
               >
-                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-                  <path d="M2 4h10" />
-                  <path d="M2 8h8" />
-                  <path d="M2 12h6" />
-                  <path d="m12 10 2 2 2-2" />
-                </svg>
-              </button>
-              <span class="scrape-tip__bubble">{{ currentSortLabel }}</span>
-            </span>
-          </template>
-          <template #panel>
-            <div class="scrape-sort-menu">
-              <button
-                v-for="opt in sortOptions"
-                :key="opt.value"
-                type="button"
-                class="scrape-sort-menu__item"
-                :class="{ 'scrape-sort-menu__item--active': sortKey === opt.value }"
-                @click="applySort(opt.value)"
-              >
-                {{ opt.label }}
+                <span class="scrape-card__poster">
+                  <img v-if="item.poster_url" :src="item.poster_url" alt="" loading="lazy" decoding="async" />
+                  <span v-else class="scrape-card__placeholder">{{ item.title.slice(0, 1) }}</span>
+                  <span class="scrape-card__mark" :class="`scrape-card__mark--${item.status}`" :title="statusMarkTitle(item)">
+                    {{ statusLabel(item) }}
+                  </span>
+                  <span v-if="item.tv_state === 'updating'" class="scrape-card__updating">追更</span>
+                  <span v-if="isItemBusy(item)" class="scrape-card__busy">
+                    <BusySpinner :size="20" color="#fff" />
+                    刮削中
+                  </span>
+                </span>
+                <span class="scrape-card__meta">
+                  <span class="scrape-card__title" :title="item.title">{{ item.title }}</span>
+                  <span class="scrape-card__sub">
+                    {{ item.media_type === "tv" ? "剧集" : "电影" }}
+                    <span v-if="item.year && item.tv_state !== 'updating'"> · {{ item.year }}</span>
+                    <span v-if="episodeProgressText(item)"> · {{ episodeProgressText(item) }}</span>
+                  </span>
+                </span>
               </button>
             </div>
-          </template>
-        </AppDropdown>
-        <span class="scrape-tip scrape-tip--right">
-          <AppIconButton
-            icon="hand-sync-alt"
-            label="刷新"
-            variant="secondary"
-            size="md"
-            :disabled="refreshing"
-            no-native-title
-            @click="refreshAll"
-          />
-          <span class="scrape-tip__bubble">重建刮削索引（扫描本地 STRM 目录）</span>
-        </span>
-        <span class="scrape-tip scrape-tip--right">
-          <AppIconButton
-            icon="hand-settings"
-            label="STRM 刮削设置"
-            variant="secondary"
-            size="md"
-            no-native-title
-            @click="emit('open-settings')"
-          />
-          <span class="scrape-tip__bubble">STRM 刮削设置</span>
-        </span>
-      </div>
+          </div>
+          <div class="scrape-wall-foot">
+            <span v-if="loadingMore" class="scrape-wall-foot__hint">正在加载更多…</span>
+            <span
+              v-else-if="hasMore"
+              ref="loadMoreSentinelEl"
+              class="scrape-wall-foot__hint scrape-wall-foot__hint--more"
+            >
+              继续下滑加载更多（{{ loadedCount }} / {{ totalMatched }}）
+            </span>
+            <span v-else-if="totalMatched > 0" class="scrape-wall-foot__hint">已加载全部 {{ totalMatched }} 项</span>
+          </div>
+        </div>
+      </template>
     </div>
+
+    <AdminSettingsDrawer
+      :open="detailOpen"
+      :title="detailItem?.title || '作品详情'"
+      variant="detail"
+      @close="requestCloseWork"
+      @closed="clearClosedWork"
+    >
+      <StrmScrapeWorkDetailView
+        v-if="detailItem"
+        :key="detailItem.id"
+        ref="detailView"
+        :item="detailItem"
+        :detail="detail"
+        :loading="detailLoading"
+        :error="detailError"
+        :busy="running || Boolean(markingNormalId) || Boolean(rescrapingId)"
+        :action="detailAction"
+        :status-label="statusLabel(detailItem)"
+        @retry="loadWorkDetail(detail?.season)"
+        @season="loadWorkDetail"
+        @action="runDetailAction"
+        @match="openRematch(detailItem)"
+      />
+    </AdminSettingsDrawer>
 
     <StrmScrapeScopePicker
       v-if="selectedTaskId"
@@ -910,264 +1469,23 @@ defineExpose({
       @save="saveScope"
     />
 
-    <div v-if="running && progress" class="scrape-progress">
-      <span class="scrape-progress__msg">{{ progress.message || "刮削进行中…" }}</span>
-      <span class="scrape-progress__nums">{{ progress.done }}/{{ progress.total }}</span>
-    </div>
-
-    <AdminEmptyState
-      v-if="!loading && !tasks.length"
-      icon="hand-play"
-      title="还没有 STRM 任务"
-      description="请先在「STRM 任务」里创建任务，再回来刮削其输出目录。"
-    />
-
-    <template v-else-if="!loading">
-      <div class="scrape-toolbar">
-        <div class="scrape-filters">
-          <button
-            v-for="f in [
-              { key: 'all', label: '全部状态' },
-              { key: 'ok', label: '已刮削' },
-              { key: 'doubt', label: '匹配存疑' },
-              { key: 'miss', label: '缺失' },
-            ]"
-            :key="f.key"
-            type="button"
-            class="scrape-filter"
-            :class="{ 'scrape-filter--active': filter === f.key }"
-            @click="filter = f.key as FilterKey"
-          >
-            {{ f.label }}
-          </button>
-          <span class="scrape-toolbar__sep" />
-          <button
-            type="button"
-            class="scrape-filter"
-            :class="{ 'scrape-filter--active': typeFilter === 'all' }"
-            @click="setTypeFilter('all')"
-          >
-            全部类型
-          </button>
-          <button
-            type="button"
-            class="scrape-filter"
-            :class="{ 'scrape-filter--active': typeFilter === 'movie' }"
-            @click="setTypeFilter('movie')"
-          >
-            电影
-          </button>
-          <span
-            class="scrape-type-tv"
-            :class="{ 'scrape-type-tv--on': typeFilter === 'tv' }"
-          >
-            <button
-              type="button"
-              class="scrape-filter scrape-filter--inline"
-              :class="{ 'scrape-filter--active': typeFilter === 'tv' && tvSubFilter === 'all' }"
-              @click="setTypeFilter('tv')"
-            >
-              剧集
-            </button>
-            <span class="scrape-type-tv__mark" aria-hidden="true">（</span>
-            <button
-              type="button"
-              class="scrape-filter scrape-filter--inline"
-              :class="{ 'scrape-filter--active': typeFilter === 'tv' && tvSubFilter === 'ended' }"
-              @click="setTVSubFilter('ended')"
-            >
-              完结
-            </button>
-            <span class="scrape-type-tv__mark" aria-hidden="true">·</span>
-            <button
-              type="button"
-              class="scrape-filter scrape-filter--inline"
-              :class="{ 'scrape-filter--active': typeFilter === 'tv' && tvSubFilter === 'updating' }"
-              @click="setTVSubFilter('updating')"
-            >
-              追更
-            </button>
-            <span class="scrape-type-tv__mark" aria-hidden="true">）</span>
-          </span>
-        </div>
-        <div class="scrape-toolbar__right">
-          <span v-if="totalMatched > 0" class="scrape-toolbar__count">已加载 {{ loadedCount }} / {{ totalMatched }}</span>
-          <AppDropdown v-model:open="namingTipOpen" trigger="click" align="right" :min-width="340">
-            <template #trigger="{ open, toggle }">
-              <button
-                type="button"
-                class="scrape-naming-tip"
-                :class="{ 'scrape-naming-tip--open': open }"
-                :aria-expanded="open"
-                @click.stop="toggle"
-              >
-                <span class="scrape-naming-tip__mark" aria-hidden="true">i</span>
-                <span class="scrape-naming-tip__text">命名越规范，刮削越稳</span>
-              </button>
-            </template>
-            <template #panel>
-              <div class="scrape-naming-panel">
-                <div class="scrape-naming-panel__title">刮削小提示</div>
-                <p class="scrape-naming-panel__lead">
-                  这里是辅助刮削，识别能力有限。若库里的命名比较杂乱，可能会出现漏刮或认不准；把目录和文件名整理得清楚一些，成功率会高很多。
-                </p>
-                <div class="scrape-naming-panel__subtitle">可以参考这样命名</div>
-                <ul class="scrape-naming-panel__list">
-                  <li>电影目录：<code>片名 (年份)</code></li>
-                  <li>剧集目录：<code>剧名 (年份)</code>，集文件用 <code>SxxExx</code></li>
-                  <li>发布组、分辨率等信息，尽量别塞进作品目录名里</li>
-                  <li>已经比较乱的库，先稍微整理一下再刮，会轻松不少</li>
-                </ul>
-              </div>
-            </template>
-          </AppDropdown>
-        </div>
-      </div>
-
-      <AdminEmptyState
-        v-if="!items.length"
-        icon="image"
-        :title="totalCount === 0 && !hasActiveFilters ? '这个库还没有刮削结果' : '没有符合筛选的条目'"
-        :description="
-          totalCount === 0 && !hasActiveFilters
-            ? '点击右上角「开始刮削」，系统会扫描该 STRM 输出目录并写入 nfo / 海报。'
-            : '试试切换筛选或清空搜索。'
-        "
-      >
-        <AppButton
-          v-if="totalCount === 0 && !hasActiveFilters && !running"
+    <AppModal
+      :open="mobileNamingTipOpen"
+      bare
+      @close="mobileNamingTipOpen = false"
+    >
+      <div class="scrape-naming-modal">
+        <button
           type="button"
-          variant="primary"
-          @click="startScrape"
+          class="scrape-naming-modal__close"
+          aria-label="关闭命名提示"
+          @click="mobileNamingTipOpen = false"
         >
-          开始刮削
-        </AppButton>
-      </AdminEmptyState>
-
-      <div v-else :ref="setWallRootEl" class="scrape-wall-root">
-        <div class="scrape-wall-phantom" :style="{ height: `${wallTotalHeight}px` }">
-          <div
-            class="scrape-wall"
-            :style="{ ...wallGridStyle, transform: `translateY(${wallOffsetY}px)` }"
-          >
-            <article
-              v-for="item in wallVisibleItems"
-              :key="item.id"
-              class="scrape-card"
-              :class="{ 'scrape-card--busy': isItemBusy(item) }"
-            >
-              <div class="scrape-card__poster">
-                <img
-                  v-if="item.poster_url"
-                  :src="item.poster_url"
-                  :alt="item.title"
-                  loading="lazy"
-                  decoding="async"
-                />
-                <div v-else class="scrape-card__placeholder">{{ item.title.slice(0, 1) }}</div>
-
-                <span
-                  class="scrape-card__mark"
-                  :class="`scrape-card__mark--${item.status}`"
-                  :title="statusMarkTitle(item)"
-                >
-                  <SvgIcon
-                    size="1em"
-                    :name="
-                      item.status === 'ok' ? 'check' : item.status === 'miss' ? 'minus' : 'exclamation'
-                    "
-                  />
-                </span>
-                <span
-                  v-if="item.tv_state === 'updating'"
-                  class="scrape-card__updating"
-                  title="追更中"
-                >
-                  <SvgIcon name="bolt" size="1em" />
-                  追更
-                </span>
-
-                <div v-if="isItemBusy(item)" class="scrape-card__busy" title="正在刮削">
-                  <BusySpinner :size="22" color="#fff" />
-                  <span>刮削中</span>
-                </div>
-
-                <div class="scrape-card__shade" aria-hidden="true"></div>
-                <div class="scrape-card__actions">
-                  <button
-                    v-if="canConfirmDoubt(item)"
-                    type="button"
-                    class="scrape-card__act scrape-card__act--ghost"
-                    :disabled="running || markingNormalId === item.id || Boolean(rescrapingId)"
-                    :title="markingNormalId === item.id ? '处理中…' : '确认当前匹配'"
-                    @click="confirmDoubt(item)"
-                  >
-                    <SvgIcon name="check" size="1em" />
-                    <span>{{ markingNormalId === item.id ? "…" : "确认" }}</span>
-                  </button>
-                  <button
-                    v-else-if="canMarkEnded(item)"
-                    type="button"
-                    class="scrape-card__act scrape-card__act--ghost"
-                    :disabled="running || markingNormalId === item.id || Boolean(rescrapingId)"
-                    :title="markingNormalId === item.id ? '处理中…' : markActionLabel(item) === '完成' ? '标记完成' : '设为完结'"
-                    @click="markEnded(item)"
-                  >
-                    <SvgIcon name="flag-checkered" size="1em" />
-                    <span>{{ markingNormalId === item.id ? "…" : markActionLabel(item) }}</span>
-                  </button>
-                  <button
-                    v-else-if="canRescrape(item)"
-                    type="button"
-                    class="scrape-card__act scrape-card__act--ghost"
-                    :disabled="running || rescrapingId === item.id || Boolean(markingNormalId)"
-                    :title="rescrapingId === item.id ? '处理中…' : '重新刮削'"
-                    @click="rescrapeItem(item)"
-                  >
-                    <SvgIcon name="rotate" size="1em" />
-                    <span>{{ rescrapingId === item.id ? "…" : "重刮" }}</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="scrape-card__act"
-                    :disabled="running || Boolean(markingNormalId) || Boolean(rescrapingId)"
-                    title="重新匹配"
-                    @click="openRematch(item)"
-                  >
-                    <SvgIcon name="magnifying-glass" size="1em" />
-                    <span>匹配</span>
-                  </button>
-                </div>
-              </div>
-              <div class="scrape-card__meta">
-                <div class="scrape-card__title" :title="item.title">{{ item.title }}</div>
-                <div class="scrape-card__sub">
-                  <span>{{ item.media_type === "tv" ? "剧集" : "电影" }}</span>
-                  <span v-if="item.year && item.tv_state !== 'updating'">· {{ item.year }}</span>
-                  <span
-                    v-if="episodeProgressText(item)"
-                    :class="{ 'scrape-card__ep-gap': item.tv_state === 'updating' }"
-                  >
-                    · {{ episodeProgressText(item) }}
-                  </span>
-                </div>
-              </div>
-            </article>
-          </div>
-        </div>
-        <div class="scrape-wall-foot">
-          <span v-if="loadingMore" class="scrape-wall-foot__hint">正在加载更多…</span>
-          <span
-            v-else-if="hasMore"
-            ref="loadMoreSentinelEl"
-            class="scrape-wall-foot__hint scrape-wall-foot__hint--more"
-          >
-            继续下滑加载更多（{{ loadedCount }} / {{ totalMatched }}）
-          </span>
-          <span v-else-if="totalMatched > 0" class="scrape-wall-foot__hint">已加载全部 {{ totalMatched }} 项</span>
-        </div>
+          ×
+        </button>
+        <ScrapeNamingTips />
       </div>
-    </template>
+    </AppModal>
 
     <AppModal :open="matchOpen" title="重新匹配元数据" size="account" @close="closeRematch">
       <div v-if="matchItem" class="scrape-match">
@@ -1267,389 +1585,321 @@ defineExpose({
 </template>
 
 <style scoped>
-.scrape-panel {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-card);
-  box-shadow: var(--shadow-card);
+.scrape-panel { min-width: 0; }
+.scrape-catalog { display: flow-root; }
+.scrape-feature {
+  position: relative;
+  isolation: isolate;
+  border-radius: var(--radius-md);
+  background: #121c2c;
+  color: #fff;
+}
+.scrape-feature--populated,
+.scrape-feature--reserved {
+  display: flex;
+  flex-direction: column;
+  height: clamp(300px, 24vw, 460px);
   overflow: hidden;
+}
+.scrape-feature__art {
+  position: absolute;
+  inset: 0;
+  z-index: -2;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  object-fit: cover;
+  object-position: center 38%;
+}
+.scrape-feature::after {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  content: "";
+  background: linear-gradient(90deg, #101a2af5 0%, #101a2acc 28%, #101a2a52 65%, #101a2a12);
+  pointer-events: none;
 }
 .scrape-panel__head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--border-soft);
-  background: var(--panel-head-bg);
+  gap: 8px;
+  flex: 0 0 auto;
+  min-height: 46px;
+  padding: 7px 12px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  border-radius: inherit;
+  color-scheme: dark;
+  white-space: nowrap;
+  color: #f2f6ff;
+  background: linear-gradient(180deg, #080c14c7, #080c144d 72%, #080c1400);
 }
-@media (max-width: 560px) {
-  /* 手机小屏：头部允许换行，避免标题/任务选择器与右侧操作按钮挤压重叠 */
-  .scrape-panel__head {
-    flex-wrap: wrap;
-    gap: 8px 12px;
-  }
-
-  .scrape-panel__head-left {
-    flex: 1 1 100%;
-    min-width: 0;
-  }
-
-  .scrape-panel__head-actions {
-    margin-left: auto;
-  }
-
-  .scrape-panel__task-select {
-    min-width: 0;
-  }
-
-  .scrape-search-expand--open .scrape-search-expand__input {
-    width: min(200px, 42vw);
-    max-width: min(200px, 42vw);
-  }
+.scrape-feature--populated .scrape-panel__head {
+  border-radius: var(--radius-md) var(--radius-md) 0 0;
 }
-.scrape-panel__head-left {
+.scrape-panel__head-left, .scrape-panel__head-actions, .scrape-types {
   display: flex;
   align-items: center;
-  gap: 10px;
-  min-width: 0;
-  flex: 1 1 auto;
+  gap: 5px;
+  flex: 0 0 auto;
 }
-.scrape-panel__head h2 {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 700;
-  color: var(--text);
+.scrape-panel__head h2 { margin: 0 4px 0 0; font-size: 14px; font-weight: 750; }
+.scrape-panel__head-actions { margin-left: auto; }
+.scrape-types { padding-inline: 2px; }
+.scrape-scope-button, .scrape-icon-btn, .scrape-filter {
+  min-height: 29px;
+  padding: 4px 7px;
+  border: 1px solid #ffffff36;
+  border-radius: 5px;
+  background: #101c30ab;
+  color: inherit;
+  font-size: 12px;
+}
+.scrape-head-select { min-width: 0; flex: 0 0 auto; }
+.scrape-head-select--task { width: 132px; }
+.scrape-head-select--status { width: 108px; }
+.scrape-head-select--type { display: none; width: 104px; }
+.scrape-head-select :deep(.select) { width: 100%; }
+.scrape-head-select :deep(.select__trigger) {
+  height: 29px;
+  min-height: 29px;
+  padding: 0 8px;
+  border-color: #ffffff36;
+  border-radius: 5px;
+  background: #101c30ab;
+  color: #f2f6ff;
+  font-size: 12px;
+}
+.scrape-head-select :deep(.select__trigger:hover:not(:disabled)) { border-color: #ffffff66; }
+.scrape-head-select :deep(.select__arrow) { color: #d8e3f5; font-size: 11px; }
+.scrape-head-select :deep(.select__trigger > span:first-child) {
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
-.scrape-panel__task-select {
-  width: min(200px, 42vw);
-  flex: 0 1 200px;
-  min-width: 120px;
+.scrape-filter { border-color: transparent; background: transparent; }
+.scrape-filter--live { display: inline-flex; align-items: center; gap: 5px; flex: 0 0 auto; }
+.scrape-filter--live::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: #4ade80; animation: scrape-live-pulse 1.8s ease-in-out infinite; }
+@keyframes scrape-live-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .3; } }
+.scrape-filter:hover, .scrape-filter[aria-pressed="true"],
+.scrape-scope-button:hover:not(:disabled), .scrape-icon-btn:hover:not(:disabled), .scrape-icon-btn--active {
+  background: #ffffff2b;
+  color: #fff;
 }
-.scrape-panel__scope-button {
-  white-space: nowrap;
+.scrape-scope-button:disabled, .scrape-icon-btn:disabled { opacity: .52; cursor: default; }
+.scrape-icon-btn { display: grid; place-items: center; width: 30px; padding: 0; }
+.scrape-toolbar__count { padding-inline: 3px; font-size: 12px; color: #d8e3f5; }
+.scrape-naming-tip__mark { font-family: Georgia, serif; font-weight: 800; }
+.scrape-feature__search {
+  position: absolute;
+  top: 48px;
+  right: 12px;
+  z-index: 3;
+  padding: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+  border-radius: var(--radius-sm);
 }
-.scrape-panel__head-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-.scrape-icon-btn {
-  width: 36px;
-  height: 36px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+.scrape-feature__search input {
+  width: min(215px, 69vw);
+  padding: 7px 9px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--surface);
-  color: var(--text-muted);
-  cursor: pointer;
-  flex: 0 0 auto;
-}
-.scrape-icon-btn:hover,
-.scrape-icon-btn--active {
   color: var(--text);
-  border-color: var(--brand);
 }
-.scrape-icon-btn svg {
-  width: 16px;
-  height: 16px;
+.scrape-feature__focus { position: relative; display: flex; flex: 1 1 auto; align-items: center; justify-content: space-between; min-height: 0; overflow: hidden; }
+.scrape-feature__work {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-self: stretch;
+  min-width: 0;
+  padding: 19px clamp(15px, 3vw, 34px);
 }
-
-/* 图标按钮 hover 气泡：替代浏览器原生 title 提示。
-   气泡向下展开（面板容器 overflow:hidden，向上冒会被裁切）。 */
-.scrape-tip {
-  position: relative;
-  display: inline-flex;
-  flex: 0 0 auto;
-}
-.scrape-tip__bubble {
-  position: absolute;
-  top: calc(100% + 8px);
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 40;
-  padding: 5px 10px;
-  background: #1e293b;
-  color: #e2e8f0;
-  border-radius: var(--radius-sm);
+.scrape-feature__caption {
+  margin-bottom: 6px;
+  color: #c9dbf2;
   font-size: 12px;
-  line-height: 1.4;
-  white-space: nowrap;
-  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.2);
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.12s ease;
+  font-weight: 650;
 }
-.scrape-tip__bubble::after {
-  content: "";
-  position: absolute;
-  bottom: 100%;
-  left: 50%;
-  transform: translateX(-50%);
-  border: 5px solid transparent;
-  border-bottom-color: #1e293b;
+.scrape-feature__cta {
+  align-self: flex-start;
+  flex: 0 0 auto;
+  width: 96px;
+  justify-content: center;
 }
-.scrape-tip:hover .scrape-tip__bubble,
-.scrape-tip:focus-within .scrape-tip__bubble {
-  opacity: 1;
-}
-/* 靠右按钮：气泡右对齐，避免超出视口 */
-.scrape-tip--right .scrape-tip__bubble {
-  left: auto;
-  right: 0;
-  transform: none;
-}
-.scrape-tip--right .scrape-tip__bubble::after {
-  left: auto;
-  right: 8px;
-  transform: none;
-}
-.dark .scrape-tip__bubble {
-  background: #e2e8f0;
-  color: #1e293b;
-}
-.dark .scrape-tip__bubble::after {
-  border-bottom-color: #e2e8f0;
-}
-.scrape-search-expand {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-.scrape-search-expand__input {
-  width: 0;
-  max-width: 0;
-  height: 36px;
-  padding: 0;
-  margin: 0;
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm);
-  background: var(--surface);
-  color: var(--text);
-  font-size: 13px;
-  outline: none;
-  opacity: 0;
+.scrape-feature h3 {
+  display: flex;
+  align-items: flex-start;
+  flex: 0 1 auto;
+  height: 96px;
+  margin: 0 0 14px;
+  font-size: clamp(30px, 3.4vw, 52px);
+  line-height: 1.14;
+  font-weight: 800;
   overflow: hidden;
-  pointer-events: none;
-  transition:
-    width 0.22s ease,
-    max-width 0.22s ease,
-    padding 0.22s ease,
-    border-color 0.22s ease,
-    opacity 0.18s ease;
 }
-.scrape-search-expand--open .scrape-search-expand__input {
-  width: 200px;
-  max-width: 200px;
-  padding: 0 12px;
-  border-color: var(--border);
-  opacity: 1;
-  pointer-events: auto;
+.scrape-feature h3 > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.scrape-search-expand--open .scrape-search-expand__input:focus {
-  border-color: var(--brand);
+.scrape-feature h3 img { display: block; max-width: min(420px, 100%); max-height: 96px; object-fit: contain; }
+.scrape-feature h3:has(img:not([hidden])) .scrape-title-fallback { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+.scrape-feature__switch { display: flex; align-self: flex-end; align-items: center; flex-shrink: 0; gap: 6px; padding: 0 12px 12px 0; font-size: 12px; }
+.scrape-feature__switch .scrape-icon-btn { border-radius: 50%; font-size: 18px; }
+.scrape-progress { display: flex; justify-content: space-between; gap: 10px; margin: 10px 0 0; padding: 8px 10px; background: var(--accent-soft); color: var(--brand); border-radius: var(--radius-sm); }
+.scrape-progress__msg { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.scrape-progress__nums { flex: 0 0 auto; font-variant-numeric: tabular-nums; }
+.scrape-wall-root { position: relative; }
+.scrape-wall-phantom { position: relative; }
+.scrape-wall { position: absolute; inset: 0 0 auto; display: grid; gap: 14px; }
+.scrape-wall-foot { text-align: center; margin: 6px 12px 14px; }
+.scrape-wall-foot__hint { display: inline-block; color: var(--text-muted); font-size: 12px; }
+.scrape-card { display: block; width: 100%; text-align: left; min-width: 0; padding: 0; border: 0; background: transparent; color: var(--text); border-radius: var(--radius-md); cursor: pointer; }
+.scrape-card:focus-visible { outline: 2px solid var(--brand); outline-offset: 3px; }
+.scrape-card__poster { display: block; position: relative; overflow: hidden; aspect-ratio: 2 / 3; border-radius: var(--radius-md); background: var(--surface-sunken); }
+.scrape-card__poster img { display: block; width: 100%; height: 100%; object-fit: cover; transition: transform .2s ease; }
+.scrape-card:hover .scrape-card__poster img { transform: scale(1.04); }
+.scrape-card__placeholder { display: grid; width: 100%; height: 100%; place-items: center; color: var(--text-muted); font-size: 34px; font-weight: 750; }
+.scrape-card__mark, .scrape-card__updating { position: absolute; top: 7px; display: inline-flex; align-items: center; gap: 4px; border-radius: 5px; font-size: 10px; font-weight: 720; line-height: 1; padding: 4px 6px; }
+.scrape-card__mark { left: 7px; background: #e8edf4; color: #35455b; }
+.scrape-card__mark::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+.scrape-card__mark--ok { background: #dff5e9; color: #145738; }
+.scrape-card__mark--doubt { background: #f8e9cf; color: #714717; }
+.scrape-card__updating { right: 7px; background: #e6f1fe; color: #174877; }
+.scrape-card__busy { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 7px; background: #101c2ba8; color: #fff; font-size: 12px; }
+.scrape-card__meta { display: block; height: 49px; padding-top: 7px; }
+.scrape-card__title, .scrape-card__sub { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.scrape-card__title { font-weight: 700; font-size: 13px; }
+.scrape-card__sub { margin-top: 2px; color: var(--text-muted); font-size: 12px; }
+@media (max-width: 1250px) {
+  .scrape-types { display: none; }
+  .scrape-head-select--type { display: block; }
 }
-.scrape-naming-tip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  max-width: min(240px, 40vw);
-  padding: 4px 2px;
-  border: none;
+.scrape-naming-modal {
+  position: relative;
+  width: min(92vw, 390px);
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  box-shadow: var(--shadow-pop);
+}
+.scrape-naming-modal :deep(.scrape-naming-panel) {
+  max-width: none;
+  padding: 34px 20px 18px;
+}
+.scrape-naming-modal__close {
+  position: absolute;
+  top: 7px;
+  right: 9px;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
   border-radius: var(--radius-xs);
   background: transparent;
-  color: var(--accent-text);
-  font-size: 12px;
-  line-height: 1.35;
+  color: var(--text-muted);
+  font-size: 17px;
+  line-height: 1;
   cursor: pointer;
-  text-align: left;
 }
-.scrape-naming-tip:hover,
-.scrape-naming-tip--open {
-  color: var(--brand-strong);
+.scrape-naming-modal__close:hover {
+  background: var(--surface-sunken);
+  color: var(--text);
 }
-.scrape-naming-tip__mark {
-  display: inline-grid;
-  place-items: center;
-  flex: 0 0 auto;
-  width: 15px;
-  height: 15px;
-  border-radius: 50%;
-  background: var(--brand);
-  color: var(--text-on-brand);
+
+.scrape-mobile-filter, .scrape-mobile-more { display: none; }
+
+@media (max-width: 768px) {
+  .scrape-panel__head { gap: 5px; padding-inline: 6px; overflow-x: hidden; }
+  .scrape-panel__head-left, .scrape-panel__head-actions { gap: 4px; }
+  .scrape-panel__head h2, .scrape-toolbar__count { display: none; }
+  .scrape-head-select--task { width: 86px; }
+  .scrape-head-select--type, .scrape-head-select--status, .scrape-filter--live { display: none; }
+  .scrape-desktop-only { display: none !important; }
+  .scrape-scope-button { max-width: 72px; overflow: hidden; text-overflow: ellipsis; }
+  .scrape-mobile-filter, .scrape-mobile-more { display: grid; }
+  .scrape-mobile-filter { position: relative; }
+  .scrape-mobile-dot { position: absolute; top: 4px; right: 4px; width: 5px; height: 5px; border-radius: 50%; background: #4ade80; }
+  .scrape-feature__switch { padding-right: 8px; }
+  .scrape-card__mark, .scrape-card__updating { top: 5px; padding-inline: 4px; font-size: 9px; }
+  .scrape-card__mark { left: 5px; }
+  .scrape-card__updating { right: 5px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .scrape-card__poster img { transition: none; }
+  .scrape-filter--live::before { animation: none; }
+}
+.scrape-mobile-menu {
+  min-width: 230px;
+  max-height: min(68vh, 520px);
+  overflow-y: auto;
+  padding: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-pop);
+}
+.scrape-mobile-menu__title {
+  padding: 4px 8px 7px;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 700;
+}
+.scrape-mobile-menu__section {
+  padding: 8px 8px 5px;
+  color: var(--text-muted);
   font-size: 10px;
-  font-weight: 700;
-  font-style: italic;
-  line-height: 1;
+  font-weight: 650;
 }
-.scrape-naming-tip__text {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.scrape-mobile-menu__grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
 }
-.scrape-naming-panel {
-  padding: 12px 14px;
-  max-width: 360px;
-}
-.scrape-naming-panel__title {
-  font-size: 13px;
-  font-weight: 700;
+.scrape-mobile-menu__grid--one { grid-template-columns: 1fr; }
+.scrape-mobile-menu__choice {
+  min-height: 34px;
+  padding: 0 9px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
+  background: transparent;
   color: var(--text);
-  margin-bottom: 6px;
-}
-.scrape-naming-panel__subtitle {
-  font-size: 12px;
-  font-weight: 700;
-  color: var(--text);
-  margin: 10px 0 6px;
-}
-.scrape-naming-panel__lead {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.55;
-  color: var(--text-muted);
-}
-.scrape-naming-panel__list {
-  margin: 0;
-  padding-left: 1.1em;
-  font-size: 12px;
-  line-height: 1.65;
-  color: var(--text);
-}
-.scrape-naming-panel__list code {
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: var(--border-soft);
   font-size: 11px;
-}
-.scrape-progress {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 12px;
-  padding: 10px 16px;
-  background: var(--tab-active-bg);
-  color: var(--accent-text);
-  font-size: 13px;
-  border-bottom: 1px solid var(--tab-active-border);
-}
-.scrape-progress__msg {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.scrape-progress__nums {
-  font-weight: 700;
-  white-space: nowrap;
-}
-.scrape-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 10px 16px;
-  border-bottom: 1px solid var(--border-soft);
-  flex-wrap: wrap;
-}
-.scrape-toolbar__right {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: 0 0 auto;
-  min-width: 0;
-}
-.scrape-toolbar__count {
-  color: var(--text-muted);
-  font-size: 12px;
-  white-space: nowrap;
-}
-.scrape-filters {
-  display: flex;
-  gap: 2px;
-  flex-wrap: wrap;
-  align-items: center;
-  min-width: 0;
-  flex: 1 1 auto;
-}
-.scrape-filter {
-  position: relative;
-  padding: 6px 11px;
-  border: none;
-  border-radius: var(--radius-sm);
-  color: var(--text-muted);
-  background: transparent;
+  text-align: left;
   cursor: pointer;
-  font-size: 13px;
-  font-weight: 500;
-  transition: color 0.15s ease, background 0.15s ease;
 }
-.scrape-filter--inline {
-  padding: 6px 5px;
+.scrape-mobile-menu__choice:hover { background: var(--border-soft); }
+.scrape-mobile-menu__choice.is-active { color: var(--brand); border-color: color-mix(in srgb, var(--brand) 24%, transparent); background: var(--accent-soft); font-weight: 650; }
+.scrape-mobile-menu__choice--wide { width: 100%; margin-top: 8px; }
+.scrape-mobile-menu__tools {
+  display: flex;
+  justify-content: space-around;
+  gap: 6px;
+  margin-top: 8px;
+  padding: 8px 4px 3px;
+  border-top: 1px solid var(--border-soft);
 }
-.scrape-filter:hover {
-  color: var(--text);
-  background: var(--surface-hover);
-}
-.scrape-filter--active {
-  color: var(--brand);
-  font-weight: 700;
-  background: transparent;
-}
-.scrape-filter--active::after {
-  content: "";
-  position: absolute;
-  left: 8px;
-  right: 8px;
-  bottom: 1px;
-  height: 2px;
-  border-radius: 2px;
-  background: var(--brand-gradient-h);
-}
-.scrape-filter--inline.scrape-filter--active::after {
-  left: 2px;
-  right: 2px;
-}
-.scrape-filter--active:hover {
-  color: var(--brand-strong);
-  background: var(--accent-soft);
-}
-.scrape-type-tv {
-  display: inline-flex;
-  align-items: center;
-  gap: 0;
-  padding: 0 2px;
-  border-radius: var(--radius-sm);
-}
-.scrape-type-tv--on {
-  background: color-mix(in srgb, var(--brand) 6%, transparent);
-}
-.scrape-type-tv__mark {
+.scrape-mobile-menu__tool {
+  width: 34px;
+  height: 32px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-xs);
+  background: var(--surface);
   color: var(--text-muted);
-  font-size: 13px;
-  user-select: none;
-  line-height: 1;
+  cursor: pointer;
 }
-.scrape-type-tv--on .scrape-type-tv__mark {
-  color: var(--brand);
-}
-.scrape-type-tv .scrape-filter--active {
-  background: transparent;
-}
-.scrape-type-tv .scrape-filter--active:hover {
-  background: transparent;
-}
-.scrape-toolbar__sep {
-  width: 1px;
-  height: 18px;
-  background: var(--border);
-  margin: 0 2px;
-}
+.scrape-mobile-menu__tool:hover:not(:disabled) { color: var(--brand); border-color: color-mix(in srgb, var(--brand) 32%, var(--border)); background: color-mix(in srgb, var(--brand) 6%, var(--surface)); }
+.scrape-mobile-menu__tool:disabled { opacity: .5; cursor: default; }
 .scrape-sort-menu {
   min-width: 180px;
   padding: 4px;
@@ -1677,225 +1927,6 @@ defineExpose({
   color: var(--brand);
   font-weight: 600;
   background: var(--accent-soft);
-}
-.scrape-wall-root {
-  width: 100%;
-}
-.scrape-wall-foot {
-  display: flex;
-  justify-content: center;
-  padding: 12px 16px 16px;
-}
-.scrape-wall-foot__hint {
-  color: var(--text-muted);
-  font-size: 12px;
-  line-height: 1.5;
-}
-.scrape-wall-foot__hint--more {
-  min-height: 24px;
-}
-.scrape-wall-phantom {
-  position: relative;
-  width: 100%;
-}
-.scrape-wall {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
-  gap: 14px;
-  padding: 0 16px;
-  box-sizing: border-box;
-  will-change: transform;
-}
-.scrape-card {
-  border-radius: var(--radius-md);
-  overflow: hidden;
-  border: 1px solid var(--border);
-  background: var(--surface);
-}
-.scrape-card__poster {
-  position: relative;
-  aspect-ratio: 2 / 3;
-  background: var(--surface-sunken);
-  overflow: hidden;
-}
-.scrape-card__poster img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
-}
-.scrape-card__placeholder {
-  width: 100%;
-  height: 100%;
-  display: grid;
-  place-items: center;
-  font-size: 42px;
-  font-weight: 800;
-  background: linear-gradient(135deg, color-mix(in srgb, var(--text) 88%, transparent), var(--text-muted));
-  color: var(--text-on-brand);
-}
-.scrape-card__mark {
-  position: absolute;
-  top: 8px;
-  left: 8px;
-  z-index: 2;
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
-  display: grid;
-  place-items: center;
-  color: #fff;
-  font-size: 11px;
-  box-shadow: 0 4px 10px rgba(15, 23, 42, 0.2);
-}
-.scrape-card__mark--ok {
-  background: var(--success);
-}
-.scrape-card__mark--miss {
-  background: var(--text-muted);
-}
-.scrape-card__mark--doubt {
-  background: var(--warning);
-}
-.scrape-card__updating {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  z-index: 2;
-  height: 22px;
-  padding: 0 8px;
-  border-radius: var(--radius-pill);
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 11px;
-  font-weight: 700;
-  color: #fff;
-  background: color-mix(in srgb, #0ea5e9 92%, transparent);
-  backdrop-filter: blur(6px);
-  box-shadow: 0 4px 12px rgba(14, 165, 233, 0.28);
-}
-.scrape-card__updating i, .scrape-card__updating .lp-svg-icon {
-  font-size: 10px;
-}
-.scrape-card__busy {
-  position: absolute;
-  inset: 0;
-  z-index: 4;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  color: #fff;
-  background: rgba(15, 23, 42, 0.62);
-  font-size: 12px;
-  font-weight: 700;
-  pointer-events: none;
-}
-.scrape-card__shade {
-  position: absolute;
-  inset: 0;
-  z-index: 1;
-  background: linear-gradient(180deg, transparent 45%, rgba(8, 12, 24, 0.72) 100%);
-  opacity: 0;
-  transition: opacity 0.18s ease;
-  pointer-events: none;
-}
-.scrape-card:hover .scrape-card__shade {
-  opacity: 1;
-}
-.scrape-card--busy:hover .scrape-card__shade {
-  opacity: 0;
-}
-.scrape-card__actions {
-  position: absolute;
-  left: 8px;
-  right: 8px;
-  bottom: 8px;
-  z-index: 3;
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 6px;
-  opacity: 0;
-  transform: translateY(6px);
-  transition: opacity 0.18s ease, transform 0.18s ease;
-  pointer-events: none;
-}
-.scrape-card:hover .scrape-card__actions {
-  opacity: 1;
-  transform: none;
-  pointer-events: auto;
-}
-.scrape-card--busy:hover .scrape-card__actions {
-  opacity: 0;
-  pointer-events: none;
-}
-.scrape-card__act {
-  height: 32px;
-  border: none;
-  border-radius: var(--radius-sm);
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  padding: 0 6px;
-  font-size: 12px;
-  font-weight: 700;
-  color: var(--text);
-  background: rgba(255, 255, 255, 0.94);
-  backdrop-filter: blur(10px);
-  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.18);
-  transition: background 0.15s ease, transform 0.15s ease;
-}
-.scrape-card__act i, .scrape-card__act .lp-svg-icon {
-  font-size: 11px;
-  opacity: 0.78;
-}
-.scrape-card__act:hover:not(:disabled) {
-  background: var(--surface);
-  transform: translateY(-1px);
-}
-.scrape-card__act:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
-.scrape-card__act--ghost {
-  color: #fff;
-  background: rgba(255, 255, 255, 0.14);
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  box-shadow: none;
-}
-.scrape-card__act--ghost:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.24);
-}
-.scrape-card__actions .scrape-card__act:only-child {
-  grid-column: 1 / -1;
-}
-.scrape-card__meta {
-  padding: 10px 10px 12px;
-  background: var(--surface);
-}
-.scrape-card__title {
-  font-size: 13px;
-  font-weight: 700;
-  color: var(--text);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.scrape-card__sub {
-  margin-top: 2px;
-  font-size: 12px;
-  color: var(--text-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.scrape-card__ep-gap {
-  color: var(--warning);
-  font-weight: 600;
 }
 .scrape-match {
   display: flex;

@@ -219,7 +219,7 @@ func (h *Handler) runStrmTaskNow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	mode := strings.TrimSpace(r.URL.Query().Get("mode"))
-	task, err := h.strm.RunTaskNow(r.Context(), id, mode)
+	task, err := h.strm.RunTaskNow(r.Context(), id, mode, domain.StrmRunManual)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -575,6 +575,7 @@ func mapStrmSettingAliases(in map[string]string) {
 		"conflict_policy":         settings.KeyStrmConflictPolicy,
 		"task_concurrency":        settings.KeyStrmTaskConcurrency,
 		"metadata_extensions":     settings.KeyStrmMetadataExtensions,
+		"metadata_subdirectories": settings.KeyStrmMetadataSubdirectories,
 		"metadata_max_size_mb":    settings.KeyStrmMetadataMaxSizeMB,
 		"metadata_parent_enabled": settings.KeyStrmMetadataParentEnabled,
 		"metadata_sync_mode":      settings.KeyStrmMetadataSyncMode,
